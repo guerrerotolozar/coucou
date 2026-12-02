@@ -13,7 +13,6 @@ import type { Bindings } from "./shortcuts";
 import { DEFAULT_OUTFIT, type Outfit } from "../mochi/wardrobe";
 import { pillColor } from "./pill-colors";
 import { Spotify, musicPlaying } from "./spotify";
-import type { NotarioStatus } from "../mochi/notario";
 
 export type AgentSource = "claudeCode" | "n8n" | "agent";
 export type PillBadge = "approval" | "finished" | "error";
@@ -282,28 +281,6 @@ class AppState {
 
   /** Outfit shown on Mochi while the pointer rests on a wardrobe button. */
   wardrobePreview: Outfit | null = null;
-
-  /** Independent SLATE assistant ("Notario"): decoupled from Mochi's own state. */
-  notario: NotarioStatus = {
-    is_notario_active: false,
-    mood: "idle",
-    pendingCount: 0,
-    refiningCount: 0,
-  };
-
-  setNotario(next: Partial<NotarioStatus>) {
-    const updated: NotarioStatus = { ...this.notario, ...next };
-    if (
-      updated.is_notario_active === this.notario.is_notario_active &&
-      updated.mood === this.notario.mood &&
-      updated.pendingCount === this.notario.pendingCount &&
-      updated.refiningCount === this.notario.refiningCount
-    ) {
-      return;
-    }
-    this.notario = updated;
-    this.notify();
-  }
 
   lastActivity = performance.now();
 

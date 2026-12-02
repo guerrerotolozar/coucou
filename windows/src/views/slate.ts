@@ -13,15 +13,12 @@ import {
   type SlateConversation, type SlateNote, type SlateTargets,
 } from "../core/bridge";
 import { Sound } from "../core/sound";
-import { State } from "../core/state";
-import { createNotarioVisual, type NotarioMood } from "../mochi/notario";
+import { State, type PillBadge } from "../core/state";
+import type { BotStateName } from "../core/layout";
 import type { ViewActions, ViewHost } from "./views";
 import { t, tl } from "../i18n/i18n";
 
-/** Live flag exposed for the island/notch: true while Notario has active SLATE work. */
-export function isNotarioActive(): boolean {
-  return State.notario.is_notario_active;
-}
+export const NOTARIO_PILL_ID = "integration_notario";
 
 interface TargetChoice {
   id: string | null;
@@ -87,11 +84,8 @@ export function buildSlate(actions: ViewActions): ViewHost {
   const sendBtn = h("button", { class: "send-btn", title: tl("Send") }, svg(ICONS.arrowUp, 11));
   const bar = h("div", { class: "chat-bar slate-bar" }, input, sendBtn);
 
-  const notarioHero = createNotarioVisual(60, "hero");
-  const heroWrap = h("div", { class: "slate-hero" }, notarioHero.el);
-
   const body = h("div", { class: "chat-body slate-body" }, topRow, pickerEl, previewWrap, clarifyBox, bar);
-  const cardEl = h("div", { class: "card wash chat-card slate-card" }, heroWrap, body);
+  const cardEl = h("div", { class: "card wash chat-card slate-card" }, body);
   cardEl.style.setProperty("--wash", WASH_CAPTURE);
   const el = h("div", { class: "view" }, cardEl);
 
@@ -108,7 +102,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
   let clarifyStep = 0;
   let clarifyAnswers: string[] = [];
   let thinkingFallback: number | null = null;
-  let flashMood: NotarioMood | null = null;
+  let flashMood: "happy" | "error" | null = null;
   let flashTimer: number | null = null;
 
   function setStatus(text: string, isError = false) {
@@ -189,14 +183,24 @@ export function buildSlate(actions: ViewActions): ViewHost {
   function syncNotarioState() {
     const pendingCount = clarifyQueue.length;
     const refiningCount = refiningIds.size;
-    const mood: NotarioMood = activeClarify || pendingCount > 0
-      ? "question"
-      : refiningCount > 0
-        ? "thinking"
-        : flashMood ?? "idle";
-    const is_notario_active = pendingCount > 0 || refiningCount > 0 || flashMood !== null;
-    notarioHero.setMood(mood, pendingCount);
-    State.setNotario({ is_notario_active, mood, pendingCount, refiningCount });
+    let state: BotStateName = "idle";
+    let badge: PillBadge | null = null;
+    if (activeClarify || pendingCount > 0) {
+      state = "question";
+      badge = "approval";
+    } else if (refiningCount > 0) {
+      state = "thinking";
+    } else if (flashMood === "happy") {
+      state = "finished";
+      badge = "finished";
+    } else if (flashMood === "error") {
+      state = "error";
+      badge = "error";
+    }
+    const task = State.tasks.find((t) => t.id === NOTARIO_PILL_ID);
+    if (!task) return;
+    if (task.state !== state) State.updateTask(NOTARIO_PILL_ID, state);
+    if ((task.pillBadge ?? null) !== badge) State.setPillBadge(NOTARIO_PILL_ID, badge);
   }
 
   function armThinkingFallback() {
@@ -254,16 +258,26 @@ export function buildSlate(actions: ViewActions): ViewHost {
     try {
       const res = await Bridge.slatePendingClarifications();
       const notes = res?.notes ?? [];
-      let added = false;
+      let addedClarify = false;
+      let addedRefining = false;
       for (const note of notes) {
-        if (note.ai_status !== "needs_clarification") continue;
-        if (!note.ai_questions?.length) continue;
-        if (dismissedClarifyIds.has(note.id)) continue;
-        const had = clarifyQueue.some((n) => n.id === note.id);
-        enqueueClarification(note, false);
-        if (!had) added = true;
+        const st = (note.ai_status ?? "").toLowerCase();
+        if (st === "needs_clarification") {
+          if (!note.ai_questions?.length) continue;
+          if (dismissedClarifyIds.has(note.id)) continue;
+          const had = clarifyQueue.some((n) => n.id === note.id);
+          enqueueClarification(note, false);
+          if (!had) addedClarify = true;
+        } else if ((st === "queued" || st === "processing") && note.id) {
+          refiningIds.add(note.id);
+          addedRefining = true;
+        }
       }
-      if (added && activeClarify && !State.paused && !State.pendingApproval) {
+      if (addedRefining) {
+        armThinkingFallback();
+        syncNotarioState();
+      }
+      if (addedClarify && activeClarify && !State.paused && !State.pendingApproval) {
         Sound.play("blip");
         actions.alertSlate();
       }
@@ -397,8 +411,8 @@ export function buildSlate(actions: ViewActions): ViewHost {
     }
 
     if (st === "queued" || st === "processing") {
-      if (id && clarifyQueue.some((n) => n.id === id)) {
-        removeFromClarifyQueue(id);
+      if (id) {
+        if (clarifyQueue.some((n) => n.id === id)) removeFromClarifyQueue(id);
         refiningIds.add(id);
         armThinkingFallback();
         syncNotarioState();

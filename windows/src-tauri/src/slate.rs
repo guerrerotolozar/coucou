@@ -203,16 +203,33 @@ pub async fn slate_ingest(
 
 #[tauri::command]
 pub async fn slate_pending_clarifications() -> Result<Value, String> {
-    let url = format!("{SLATE_BASE}/api/v1/notes?status=needs_clarification");
-    let resp = client(Duration::from_secs(3))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("SLATE offline: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("SLATE notes {}", resp.status()));
+    let http = client(Duration::from_secs(3))?;
+    let mut all: Vec<Value> = Vec::new();
+    let mut any_ok = false;
+    let mut last_err = String::new();
+    for status in ["needs_clarification", "queued", "processing"] {
+        let url = format!("{SLATE_BASE}/api/v1/notes?status={status}");
+        match http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                any_ok = true;
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val.get("notes").and_then(|v| v.as_array()) {
+                        all.extend(arr.iter().cloned());
+                    }
+                }
+            }
+            Ok(resp) => {
+                last_err = format!("SLATE notes {}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("SLATE offline: {e}");
+            }
+        }
     }
-    resp.json::<Value>().await.map_err(|e| e.to_string())
+    if !any_ok {
+        return Err(last_err);
+    }
+    Ok(json!({ "notes": all }))
 }
 
 #[tauri::command]

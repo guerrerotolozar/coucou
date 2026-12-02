@@ -900,6 +900,7 @@ const INTEGRATIONS: IntegrationDef[] = [
   // Nothing to enter: Spotify and YouTube Music are read from the OS (src-tauri/src/spotify.rs).
   { id: "integration_spotify", name: "Spotify", color: "#1DB954", fields: [] },
   { id: "integration_ytmusic", name: "YouTube Music", color: "#FF0000", fields: [] },
+  { id: "integration_notario", name: "Notario", color: "#8B5CF6", fields: [] },
 ];
 
 const MAX_ACTIVE = MAX_DECLARED;
