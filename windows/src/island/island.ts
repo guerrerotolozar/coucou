@@ -297,6 +297,12 @@ export class Island {
         this.engine.triggerEmote("happy");
         this.collapse();
       },
+      alertSlate: () => {
+        if (State.paused || State.pendingApproval) return;
+        this.alert("prompt", { auto: true });
+        this.grabKeyboard();
+      },
+      emote: (name) => this.emote(name),
       holdOpen: (on) => {
         if (this.holdingOpen === on) return;
         this.holdingOpen = on;

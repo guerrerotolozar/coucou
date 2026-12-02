@@ -251,6 +251,13 @@ export const Bridge = {
       conversationId: payload.conversationId ?? null,
       clipHash: payload.clipHash ?? null,
     }),
+  slatePendingClarifications: () => callOrThrow<{ notes: SlateNote[] }>("slate_pending_clarifications"),
+  slateAnswer: (noteId: string, payload: { answers?: string[]; content?: string }) =>
+    callOrThrow<{ note?: SlateNote }>("slate_answer", {
+      noteId,
+      answers: payload.answers ?? null,
+      content: payload.content ?? null,
+    }),
 
   reposition: () => call<void>("reposition"),
   fitZoom: (dpr: number) => call<boolean>("fit_zoom", { dpr }),
@@ -807,3 +814,14 @@ export type SlateClipboardCapture =
   | { kind: "empty" }
   | { kind: "text"; text: string; hash: string }
   | { kind: "image"; data_url: string; hash: string };
+
+export interface SlateNote {
+  id: string;
+  conversation_id?: string | null;
+  ai_status?: string;
+  ai_short_title?: string | null;
+  ai_questions?: string[];
+  ai_agent_note?: string | null;
+  ai_final_prompt?: string | null;
+  raw_content?: string | null;
+}

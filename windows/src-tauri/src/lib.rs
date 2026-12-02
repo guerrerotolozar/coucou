@@ -1154,6 +1154,8 @@ pub fn run() {
             slate::slate_targets,
             slate::slate_inspect_clipboard,
             slate::slate_ingest,
+            slate::slate_pending_clarifications,
+            slate::slate_answer,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

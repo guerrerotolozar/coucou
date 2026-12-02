@@ -68,6 +68,10 @@ export interface ViewActions {
   holdOpen(on: boolean): void;
   /** A Claude Code session was started from the launch card: Mochi is pleased, the island folds. */
   launched(): void;
+  /** Opens the SLATE view with keyboard focus (e.g. when Gemma asks clarifying questions). */
+  alertSlate(): void;
+  /** Triggers a brief Mochi emote (e.g. happy when SLATE finishes refining). */
+  emote(name: "happy" | "annoyed" | "proud"): void;
 }
 
 export interface ViewHost {

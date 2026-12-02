@@ -201,6 +201,53 @@ pub async fn slate_ingest(
     Ok(out)
 }
 
+#[tauri::command]
+pub async fn slate_pending_clarifications() -> Result<Value, String> {
+    let url = format!("{SLATE_BASE}/api/v1/notes?status=needs_clarification");
+    let resp = client(Duration::from_secs(3))?
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("SLATE offline: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("SLATE notes {}", resp.status()));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn slate_answer(
+    note_id: String,
+    answers: Option<Vec<String>>,
+    content: Option<String>,
+) -> Result<Value, String> {
+    let id = note_id.trim();
+    if id.is_empty() {
+        return Err("Missing note_id".into());
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(list) = answers.filter(|v| !v.is_empty()) {
+        payload.insert("answers".into(), json!(list));
+    } else if let Some(c) = content.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        payload.insert("content".into(), json!(c));
+    } else {
+        return Err("Answer is empty".into());
+    }
+    let url = format!("{SLATE_BASE}/api/v1/notes/{id}/answer");
+    let resp = client(Duration::from_secs(10))?
+        .post(&url)
+        .json(&Value::Object(payload))
+        .send()
+        .await
+        .map_err(|e| format!("SLATE answer error: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("SLATE answer {status}: {body}"));
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
 /// Parses a single SSE frame (`event:` + `data:` lines) into `(event_name, data)`.
 fn parse_sse_frame(frame: &str) -> Option<(String, String)> {
     let mut event = String::new();
@@ -229,6 +276,7 @@ pub fn spawn_events(app: AppHandle) {
         loop {
             match http.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
+                    let _ = app.emit_to(WINDOW_LABEL, "slate-connected", ());
                     let mut stream = resp.bytes_stream();
                     let mut buf = String::new();
                     while let Some(chunk) = stream.next().await {

@@ -1,15 +1,17 @@
-// SLATE v2 quick capture view — replaces the old chat view in the island's
-// "prompt" slot. Uses Coucou's native card, picker and bar aesthetics:
+// SLATE v2 quick capture + clarification Q&A view — replaces the old chat view
+// in the island's "prompt" slot. Uses Coucou's native card, picker and bar:
 //   * Auto-fills clipboard text or screenshot on open (hash-deduplicated in Rust).
 //   * Picks Inbox (default, zero GPU) or an Antigravity project/conversation.
 //   * On Enter, folds immediately; if sent to a conversation, keeps Mochi
-//     "thinking" until SLATE's SSE (`slate-event` -> `note-updated`) reports done.
+//     "thinking" until SLATE's SSE (`slate-event` -> `note-updated`) reports:
+//       - `needs_clarification`: expands the island in amber/question mode to answer.
+//       - `ready`: plays finish chime + happy emote without opening the island.
 
 import { h, svg, clear } from "./dom";
 import { ICONS } from "./icons";
 import {
   Bridge, onEvent,
-  type SlateConversation, type SlateTargets,
+  type SlateConversation, type SlateNote, type SlateTargets,
 } from "../core/bridge";
 import { Sound } from "../core/sound";
 import { State } from "../core/state";
@@ -24,13 +26,17 @@ interface TargetChoice {
 
 const inboxChoice = (): TargetChoice => ({ id: null, label: t("Inbox"), group: null });
 
+const WASH_CAPTURE = "rgba(99,102,241,0.5)";
+const WASH_CLARIFY = "rgba(245,158,11,0.55)";
+const PH_CAPTURE = "SLATE — Enter para enviar, Ctrl+V para captura…";
+const PH_CLARIFY = "Responde aquí — Enter para enviar…";
+
 interface SlateSseEvent {
   event: string;
-  data?: {
-    id?: string;
+  data?: SlateNote & {
     note_id?: string;
     status?: string;
-    note?: { id?: string; status?: string };
+    note?: SlateNote & { status?: string };
   };
 }
 
@@ -58,18 +64,25 @@ export function buildSlate(actions: ViewActions): ViewHost {
   );
   const previewWrap = h("div", { class: "slate-thumb" }, previewImg, previewClear);
 
+  const clarifyBadge = h("span", { class: "slate-clarify-badge", text: "SLATE · Aclaración" });
+  const clarifyTitle = h("span", { class: "slate-clarify-title" });
+  const clarifySkip = h("button", { class: "slate-clarify-skip", type: "button", text: "Luego" });
+  const clarifyHead = h("div", { class: "slate-clarify-head" }, clarifyBadge, clarifyTitle, clarifySkip);
+  const clarifyQuestions = h("ol", { class: "slate-questions" });
+  const clarifyBox = h("div", { class: "slate-clarify" }, clarifyHead, clarifyQuestions);
+
   const input = h("textarea", {
     class: "chat-input slate-input",
     rows: "2",
-    placeholder: "SLATE — Enter para enviar, Ctrl+V para captura…",
+    placeholder: PH_CAPTURE,
     spellcheck: "false",
   }) as HTMLTextAreaElement;
   const sendBtn = h("button", { class: "send-btn", title: tl("Send") }, svg(ICONS.arrowUp, 11));
   const bar = h("div", { class: "chat-bar slate-bar" }, input, sendBtn);
 
-  const body = h("div", { class: "chat-body slate-body" }, topRow, pickerEl, previewWrap, bar);
+  const body = h("div", { class: "chat-body slate-body" }, topRow, pickerEl, previewWrap, clarifyBox, bar);
   const cardEl = h("div", { class: "card wash chat-card slate-card" }, body);
-  cardEl.style.setProperty("--wash", "rgba(99,102,241,0.5)");
+  cardEl.style.setProperty("--wash", WASH_CAPTURE);
   const el = h("div", { class: "view" }, cardEl);
 
   let pickerOpen = false;
@@ -79,6 +92,9 @@ export function buildSlate(actions: ViewActions): ViewHost {
   let pendingClipHash: string | null = null;
   let targets: SlateTargets | null = null;
   const refiningIds = new Set<string>();
+  const clarifyQueue: SlateNote[] = [];
+  const dismissedClarifyIds = new Set<string>();
+  let activeClarify: SlateNote | null = null;
   let thinkingFallback: number | null = null;
 
   function setStatus(text: string, isError = false) {
@@ -101,6 +117,115 @@ export function buildSlate(actions: ViewActions): ViewHost {
   function updateTargetButton() {
     targetName.textContent = selected.group ? `${selected.group} · ${selected.label}` : selected.label;
     targetBtn.classList.toggle("open", pickerOpen);
+  }
+
+  function syncMode() {
+    if (activeClarify) {
+      if (pickerOpen) closePicker();
+      cardEl.style.setProperty("--wash", WASH_CLARIFY);
+      body.classList.add("clarifying");
+      clarifyBadge.textContent = clarifyQueue.length > 1
+        ? `SLATE · Aclaración (1/${clarifyQueue.length})`
+        : "SLATE · Aclaración";
+      const label = (activeClarify.ai_short_title || activeClarify.raw_content || "").trim();
+      clarifyTitle.textContent = label.length > 64 ? `${label.slice(0, 63)}…` : label;
+      clear(clarifyQuestions);
+      for (const q of activeClarify.ai_questions ?? []) {
+        const clean = q.trim();
+        if (clean) clarifyQuestions.append(h("li", { text: clean }));
+      }
+      input.placeholder = PH_CLARIFY;
+    } else {
+      cardEl.style.setProperty("--wash", WASH_CAPTURE);
+      body.classList.remove("clarifying");
+      input.placeholder = PH_CAPTURE;
+    }
+  }
+
+  function updateMochiOverride() {
+    const want = activeClarify || clarifyQueue.length > 0
+      ? "question"
+      : refiningIds.size > 0
+        ? "thinking"
+        : null;
+    if (want) {
+      if (State.stateOverride !== want) {
+        State.stateOverride = want;
+        State.notify();
+      }
+    } else if (State.stateOverride === "thinking" || State.stateOverride === "question") {
+      State.stateOverride = null;
+      State.notify();
+    }
+  }
+
+  function armThinkingFallback() {
+    if (thinkingFallback != null) window.clearTimeout(thinkingFallback);
+    // Safety cap so Mochi never stays stuck thinking if SLATE closes mid-refine.
+    thinkingFallback = window.setTimeout(() => {
+      thinkingFallback = null;
+      refiningIds.clear();
+      updateMochiOverride();
+    }, 180_000);
+  }
+
+  function clearThinkingFallback() {
+    if (thinkingFallback != null) {
+      window.clearTimeout(thinkingFallback);
+      thinkingFallback = null;
+    }
+  }
+
+  function removeFromClarifyQueue(id: string) {
+    const idx = clarifyQueue.findIndex((n) => n.id === id);
+    if (idx !== -1) clarifyQueue.splice(idx, 1);
+    if (activeClarify?.id === id) {
+      activeClarify = clarifyQueue[0] ?? null;
+      syncMode();
+    }
+  }
+
+  function enqueueClarification(note: SlateNote, popNow: boolean) {
+    if (!note.id || !note.ai_questions?.length) return;
+    refiningIds.delete(note.id);
+    if (refiningIds.size === 0) clearThinkingFallback();
+
+    const idx = clarifyQueue.findIndex((n) => n.id === note.id);
+    if (idx !== -1) clarifyQueue[idx] = note;
+    else clarifyQueue.push(note);
+
+    if (!activeClarify || activeClarify.id === note.id) {
+      activeClarify = note;
+    }
+    syncMode();
+    updateMochiOverride();
+
+    if (popNow && !State.paused && !State.pendingApproval) {
+      Sound.play("blip");
+      actions.alertSlate();
+    }
+  }
+
+  async function hydratePendingClarifications() {
+    try {
+      const res = await Bridge.slatePendingClarifications();
+      const notes = res?.notes ?? [];
+      let added = false;
+      for (const note of notes) {
+        if (note.ai_status !== "needs_clarification") continue;
+        if (!note.ai_questions?.length) continue;
+        if (dismissedClarifyIds.has(note.id)) continue;
+        const had = clarifyQueue.some((n) => n.id === note.id);
+        enqueueClarification(note, false);
+        if (!had) added = true;
+      }
+      if (added && activeClarify && !State.paused && !State.pendingApproval) {
+        Sound.play("blip");
+        actions.alertSlate();
+      }
+    } catch {
+      // SLATE offline — ignore silently until SSE connects.
+    }
   }
 
   function renderTargets() {
@@ -183,7 +308,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
   }
 
   async function autoFillClipboard() {
-    if (input.value.trim() || imageDataUrl) return;
+    if (activeClarify || input.value.trim() || imageDataUrl) return;
     try {
       const clip = await Bridge.slateInspectClipboard();
       if (!clip || clip.kind === "empty") return;
@@ -199,35 +324,110 @@ export function buildSlate(actions: ViewActions): ViewHost {
     }
   }
 
-  function finishRefining() {
-    if (thinkingFallback != null) {
-      window.clearTimeout(thinkingFallback);
-      thinkingFallback = null;
+  function dismissActiveClarify() {
+    if (activeClarify) {
+      dismissedClarifyIds.add(activeClarify.id);
+      removeFromClarifyQueue(activeClarify.id);
+      updateMochiOverride();
     }
-    refiningIds.clear();
-    if (State.stateOverride === "thinking") {
-      State.stateOverride = null;
-      State.notify();
-    }
-    Sound.play("finish");
+    actions.holdOpen(false);
+    actions.collapse();
   }
+
+  void onEvent<boolean>("slate-connected", () => {
+    statusDot.style.background = "#22C55E";
+    if (statusNote.classList.contains("is-error")) setStatus("");
+    void hydratePendingClarifications();
+  });
 
   void onEvent<SlateSseEvent>("slate-event", (ev) => {
     if (!ev || ev.event !== "note-updated") return;
     const note = ev.data?.note ?? ev.data;
     const id = note?.id ?? ev.data?.note_id;
-    const st = (note?.status ?? "").toLowerCase();
-    if (!refiningIds.size) return;
-    if (id && !refiningIds.has(id)) return;
-    if (st === "ready" || st === "done" || st === "completed" || st === "refined" || st === "error" || st.startsWith("fail")) {
-      if (id) refiningIds.delete(id);
-      if (refiningIds.size === 0) finishRefining();
+    const st = (note?.ai_status ?? note?.status ?? "").toLowerCase();
+
+    if (st === "needs_clarification" && id && note?.ai_questions?.length) {
+      dismissedClarifyIds.delete(id);
+      enqueueClarification(note as SlateNote, true);
+      return;
+    }
+
+    if (st === "queued" || st === "processing") {
+      if (id && clarifyQueue.some((n) => n.id === id)) {
+        removeFromClarifyQueue(id);
+        refiningIds.add(id);
+        armThinkingFallback();
+        updateMochiOverride();
+      }
+      return;
+    }
+
+    if (st === "ready" || st === "done" || st === "completed" || st === "refined") {
+      if (id) removeFromClarifyQueue(id);
+      const wasTracked = id ? refiningIds.delete(id) : refiningIds.size > 0;
+      if (refiningIds.size === 0) clearThinkingFallback();
+      updateMochiOverride();
+      if (wasTracked && refiningIds.size === 0) {
+        Sound.play("finish");
+        actions.emote("happy");
+      }
+      return;
+    }
+
+    if (st === "error" || st.startsWith("fail")) {
+      if (id) removeFromClarifyQueue(id);
+      const wasTracked = id ? refiningIds.delete(id) : refiningIds.size > 0;
+      if (refiningIds.size === 0) clearThinkingFallback();
+      updateMochiOverride();
+      if (wasTracked) {
+        Sound.play("error");
+        actions.emote("annoyed");
+      }
     }
   });
 
+  // Check once on startup in case SSE connected before the webview mounted.
+  void hydratePendingClarifications();
+
   async function submit() {
     const content = input.value.trim();
-    if ((!content && !imageDataUrl) || sending) return;
+    if (sending) return;
+
+    if (activeClarify) {
+      if (!content) return;
+      const targetNote = activeClarify;
+      sending = true;
+      sendBtn.setAttribute("disabled", "true");
+      Sound.play("send");
+      try {
+        const single = (targetNote.ai_questions?.length ?? 0) === 1;
+        await Bridge.slateAnswer(
+          targetNote.id,
+          single ? { answers: [content] } : { content },
+        );
+        input.value = "";
+        dismissedClarifyIds.delete(targetNote.id);
+        removeFromClarifyQueue(targetNote.id);
+        refiningIds.add(targetNote.id);
+        armThinkingFallback();
+        updateMochiOverride();
+        if (activeClarify) {
+          input.focus();
+        } else {
+          actions.holdOpen(false);
+          actions.collapse();
+        }
+      } catch (err) {
+        Sound.play("error");
+        setStatus(String(err).replace(/^Error:\s*/, ""), true);
+      } finally {
+        sending = false;
+        sendBtn.removeAttribute("disabled");
+      }
+      return;
+    }
+
+    if (!content && !imageDataUrl) return;
     if (pickerOpen) closePicker();
     sending = true;
     sendBtn.setAttribute("disabled", "true");
@@ -253,11 +453,8 @@ export function buildSlate(actions: ViewActions): ViewHost {
       if (convId) {
         const noteId = res?.note?.id;
         if (noteId) refiningIds.add(noteId);
-        State.stateOverride = "thinking";
-        State.notify();
-        if (thinkingFallback != null) window.clearTimeout(thinkingFallback);
-        // Safety cap so Mochi never stays stuck thinking if SLATE closes mid-refine.
-        thinkingFallback = window.setTimeout(() => finishRefining(), 180_000);
+        armThinkingFallback();
+        updateMochiOverride();
       } else {
         Sound.play("approve");
       }
@@ -272,7 +469,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
   }
 
   targetBtn.addEventListener("click", () => {
-    if (sending) return;
+    if (sending || activeClarify) return;
     if (pickerOpen) closePicker();
     else openPicker();
   });
@@ -282,9 +479,15 @@ export function buildSlate(actions: ViewActions): ViewHost {
     input.focus();
   });
 
+  clarifySkip.addEventListener("click", () => {
+    if (sending) return;
+    dismissActiveClarify();
+  });
+
   sendBtn.addEventListener("click", () => void submit());
 
   input.addEventListener("paste", (e: Event) => {
+    if (activeClarify) return;
     const ce = e as ClipboardEvent;
     const items = ce.clipboardData?.items;
     if (!items) return;
@@ -311,6 +514,9 @@ export function buildSlate(actions: ViewActions): ViewHost {
       if (pickerOpen) {
         ke.preventDefault();
         closePicker();
+      } else if (activeClarify) {
+        ke.preventDefault();
+        dismissActiveClarify();
       } else {
         actions.holdOpen(false);
         actions.collapse();
@@ -331,13 +537,17 @@ export function buildSlate(actions: ViewActions): ViewHost {
     el,
     sync() {
       if (State.view !== "prompt" && pickerOpen) closePicker();
+      syncMode();
       updateTargetButton();
       input.disabled = sending;
     },
     focus() {
       actions.holdOpen(true);
-      void refreshHealthAndTargets();
-      void autoFillClipboard();
+      syncMode();
+      if (!activeClarify) {
+        void refreshHealthAndTargets();
+        void autoFillClipboard();
+      }
       input.focus();
     },
   };
