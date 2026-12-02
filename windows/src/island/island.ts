@@ -11,7 +11,7 @@ import {
   ROUNDED_CORNER, VIEW_LAYOUTS, botGlowColor, botGlowOpacity, botPosition, chatPromptHeight,
   islandSize,
   QUESTION_PICKER_H,
-  type BotEmoteName, type IslandMode, type IslandViewName,
+  type BotEmoteName, type BotStateName, type IslandMode, type IslandViewName,
 } from "../core/layout";
 import { Sound } from "../core/sound";
 import { State } from "../core/state";
@@ -28,6 +28,7 @@ import { dominantPct, planColor } from "../core/plan";
 import { language, t, tl } from "../i18n/i18n";
 import { claudeCompactPillVisible, closePlanCard, openPlanColor, planCardOpen } from "../views/usage";
 import { buildHeader, buildViews, type ViewActions, type ViewHost } from "../views/views";
+import { NOTARIO_PILL_ID } from "../views/slate";
 import { h } from "../views/dom";
 import { buildSessionDropList, type SessionDropList } from "../views/session-drop";
 import { DROP_TEXT_RIGHT_WITH_LIST, dropTargetAt, dropTargets } from "../core/launch";
@@ -1535,17 +1536,26 @@ export class Island {
 
     if (State.mode === "expanded" && State.view !== "uploading" && !greetingActive && !this.uploadActive && !away) {
       const d = p.diameter;
-      const color = botGlowColor(State.effectiveState);
+      const botState = this.displayedBotState();
+      const color = botGlowColor(botState);
       this.botGlow.style.display = "block";
       this.botGlow.style.width = `${d * 2.2}px`;
       this.botGlow.style.height = `${d * 2.2}px`;
       this.botGlow.style.left = `${this.botCx.value - d * 1.1}px`;
       this.botGlow.style.top = `${this.botCy.value - d * 1.1}px`;
       this.botGlow.style.background = `radial-gradient(circle, ${color} 0%, transparent 62%)`;
-      this.botGlow.style.opacity = String(botGlowOpacity(State.effectiveState));
+      this.botGlow.style.opacity = String(botGlowOpacity(botState));
     } else {
       this.botGlow.style.display = "none";
     }
+  }
+
+  /** State shown by the main Mochi canvas: Notario owns the SLATE ("prompt") view. */
+  private displayedBotState(): BotStateName {
+    if (State.mode === "expanded" && State.view === "prompt") {
+      return State.tasks.find((t) => t.id === NOTARIO_PILL_ID)?.state ?? "idle";
+    }
+    return State.effectiveState;
   }
 
   private drawBot(dt: number) {
@@ -1570,18 +1580,23 @@ export class Island {
     const ctx = this.botCanvas.getContext("2d");
     if (!ctx) return;
 
+    const inSlate = State.mode === "expanded" && State.view === "prompt";
+    const notarioTask = inSlate ? State.tasks.find((t) => t.id === NOTARIO_PILL_ID) : null;
     const focus = State.focusTask;
     // A new Coucou waits: over an idle or sleeping Mochi, the blue and the arrow
     // badge (whats-new.ts). Anything Mochi has to say comes first.
-    this.engine.setUpdateHint(this.updateHintOn() ? UPDATE_BLUE_RGB : null);
-    // While a plan card is open Mochi wears the plan's colour, like its pill.
-    this.engine.bodyColor = planCardOpen()
-      ? hexToRGB(openPlanColor())
-      : this.engine.showsUpdateHint
-        ? UPDATE_BLUE_RGB
-        : focus?.isIntegration
-          ? hexToRGB(focus.color)
-          : null;
+    this.engine.setUpdateHint(!inSlate && this.updateHintOn() ? UPDATE_BLUE_RGB : null);
+    // In the SLATE ("prompt") view, Notario is always pinned on the left regardless
+    // of which pill is focused as main.
+    this.engine.bodyColor = inSlate
+      ? hexToRGB(notarioTask?.color ?? "#8B5CF6")
+      : planCardOpen()
+        ? hexToRGB(openPlanColor())
+        : this.engine.showsUpdateHint
+          ? UPDATE_BLUE_RGB
+          : focus?.isIntegration
+            ? hexToRGB(focus.color)
+            : null;
     this.engine.particleOverhang = BOT_OVERHANG;
     this.engine.lookX = this.lookX();
     this.engine.lookY = this.lookY();
@@ -1600,7 +1615,7 @@ export class Island {
     // In the wardrobe the hovered outfit swaps in at once, without the drop-in.
     const inWardrobe = State.mode === "expanded" && State.view === "wardrobe";
     const mainFocused = State.focusId == null || State.focusId === State.mainPillId;
-    const showOutfit = mainFocused || State.mode !== "expanded" || inWardrobe;
+    const showOutfit = !inSlate && (mainFocused || State.mode !== "expanded" || inWardrobe);
     const outfit = State.wardrobePreview ?? this.seasons.get(parseOutfit(State.settings.mochiOutfit));
     // Dances while music plays: always in the compact island, expanded only on
     // the music pill's card (BotCanvasView, macOS). Asked every frame.
@@ -1608,7 +1623,7 @@ export class Island {
     // whenever the island is visible; in hidden ("solo Mochi") mode the single bot keeps
     // its normal behavior.
     const focusIsMedia = isMediaPill(State.focusTask?.id ?? "");
-    const mainDances = State.mode === "hidden" || focusIsMedia;
+    const mainDances = !inSlate && (State.mode === "hidden" || focusIsMedia);
     const dancing = mainDances && islandDances({
       music: State.spotifyPlaying,
       state: State.effectiveState,
@@ -1768,7 +1783,7 @@ export class Island {
     this.updateClock();
 
     syncMiniBotStates(State.tasks);
-    this.engine.setState(State.effectiveState);
+    this.engine.setState(this.displayedBotState());
   }
 
   /** The clock sits in the middle of the compact island, where the notch is on a Mac. */
