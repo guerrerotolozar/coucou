@@ -21,6 +21,7 @@ import {
 import { BotEngine, hexToRGB } from "../mochi/engine";
 import { Greeting } from "../mochi/greeting";
 import { createMiniBot, miniBotsBusy, pruneMiniBots, syncMiniBotStates, tickMiniBots } from "../mochi/minibots";
+import { createNotarioVisual, type NotarioVisual } from "../mochi/notario";
 import { SeasonCache, outfitChange, parseOutfit, withMusic } from "../mochi/wardrobe";
 import { UploadCanvas } from "../upload/canvas";
 import { USC, UploadSeq, uploadProgressCurve } from "../upload/sequence";
@@ -74,6 +75,7 @@ export class Island {
   private botGlow!: HTMLElement;
   private greetingCanvas!: HTMLCanvasElement;
   private miniGrid!: HTMLElement;
+  private notarioMini: NotarioVisual | null = null;
   private clockEl!: HTMLElement;
   private clockTimer?: number;
   /** The closed island's one line (core/closed.ts), and what it last showed. */
@@ -1716,19 +1718,36 @@ export class Island {
       }
     }
 
-    // Compact mini grid
+    // Compact mini grid (Mochi stays on the left; Notario joins dynamically when SLATE is active)
     const showGrid = State.mode === "compact";
     this.miniGrid.style.opacity = showGrid ? "1" : "0";
     if (showGrid) {
-      const others = State.otherTasks.slice(0, 4);
-      const solo = others.length === 1;
-      const key = `${solo ? "solo" : "grid"}~${others.map((t) => t.id).join("|")}`;
+      const notario = State.notario;
+      const notarioOn = notario.is_notario_active;
+      const others = State.otherTasks.slice(0, notarioOn ? 3 : 4);
+      const total = others.length + (notarioOn ? 1 : 0);
+      const solo = total === 1;
+      const key = `${solo ? "solo" : "grid"}~${notarioOn ? "notario|" : ""}${others.map((t) => t.id).join("|")}`;
       if (this.miniGrid.dataset.key !== key) {
         this.miniGrid.dataset.key = key;
         this.miniGrid.classList.toggle("solo", solo);
         this.miniGrid.replaceChildren();
+        this.notarioMini = null;
         const size = solo ? 20 : 13;
         const mini = !solo;
+        if (notarioOn) {
+          const nMini = createNotarioVisual(solo ? 22 : 16, "mini");
+          nMini.el.title = "Notario · SLATE";
+          nMini.el.addEventListener("mousedown", (e) => e.stopPropagation());
+          nMini.el.addEventListener("click", (e) => {
+            e.stopPropagation();
+            Sound.play("blip");
+            this.alert("prompt");
+            this.grabKeyboard();
+          });
+          this.notarioMini = nMini;
+          this.miniGrid.append(nMini.el);
+        }
         for (const t of others) {
           if (isMediaPill(t.id)) {
             const store = mediaStore(playerForPill(t.id));
@@ -1749,6 +1768,9 @@ export class Island {
           }
         }
         pruneMiniBots();
+      }
+      if (notarioOn && this.notarioMini) {
+        this.notarioMini.setMood(notario.mood, notario.pendingCount);
       }
     }
 

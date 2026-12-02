@@ -8,6 +8,7 @@ import { Ticker } from "./ticker";
 import { State, type AgentTask } from "../core/state";
 import { washRGBA, type IslandViewName, type Wash } from "../core/layout";
 import { createMiniBot, pruneMiniBots } from "../mochi/minibots";
+import { NOTARIO_COLOR, createNotarioVisual } from "../mochi/notario";
 import { buildSlate } from "./slate";
 import { buildChoose, buildUpload, buildUploading } from "./upload";
 import { renderIntegrationCard, type IntegrationCardHooks } from "./integrations";
@@ -445,14 +446,23 @@ function buildOverview(actions: ViewActions): ViewHost {
       highlightRow(rows, State.cardSelection, State.cardSelection !== shownSelection);
       shownSelection = State.cardSelection;
 
-      const others = State.otherTasks.slice(0, 4);
-      const solo = others.length === 1;
-      const pillKey = `${solo ? "solo" : "grid"}~${others.map((t) => `${t.id}:${t.color}:${t.pillBadge ?? ""}`).join("|")}`;
+      const notario = State.notario;
+      const notarioOn = notario.is_notario_active;
+      const others = State.otherTasks.slice(0, notarioOn ? 3 : 4);
+      const totalPills = others.length + (notarioOn ? 1 : 0);
+      const solo = totalPills === 1;
+      const notarioSig = notarioOn ? `~notario:${notario.mood}:${notario.pendingCount}:${notario.refiningCount}` : "";
+      const pillKey = `${solo ? "solo" : "grid"}~${others.map((t) => `${t.id}:${t.color}:${t.pillBadge ?? ""}`).join("|")}${notarioSig}`;
       if (pillKey !== pillIds) {
         pillIds = pillKey;
         pills.classList.toggle("solo", solo);
         clear(pills);
         mediaPills.length = 0;
+        if (notarioOn) {
+          const nPill = buildNotarioPill(actions);
+          if (solo) nPill.classList.add("solo-agent");
+          pills.append(nPill);
+        }
         for (const t of others) {
           if (solo && isMediaPill(t.id)) {
             const p = buildSoloMediaCard(t, () => actions.setFocus(t.id));
@@ -487,6 +497,50 @@ export function hasSessionTicker(task: AgentTask): boolean {
   const isSession = category === "workspace" || category === "agent" ||
     (category == null && task.id.startsWith("agent_"));
   return isSession && (task.state !== "idle" || task.steps.length > 0);
+}
+
+function buildNotarioPill(actions: ViewActions): HTMLElement {
+  const n = State.notario;
+  const visual = createNotarioVisual(26, "pill");
+  visual.setMood(n.mood, n.pendingCount);
+  const sub = n.pendingCount > 0
+    ? `${n.pendingCount} por aclarar`
+    : n.mood === "thinking"
+      ? "Refinando…"
+      : n.mood === "happy"
+        ? "Listo"
+        : n.mood === "error"
+          ? "Fallo"
+          : "SLATE";
+  const pill = h(
+    "div",
+    {
+      class: "pill notario-pill",
+      onclick: () => {
+        actions.blip();
+        actions.setView("prompt");
+      },
+    },
+    visual.el,
+    h(
+      "span",
+      { class: "notario-pill-text" },
+      h("span", { class: "lbl", text: "Notario" }),
+      h("span", { class: "notario-pill-sub", text: sub }),
+    ),
+  );
+  pill.style.borderColor = `${NOTARIO_COLOR}48`;
+  pill.addEventListener("mouseenter", () => {
+    pill.style.background = `${NOTARIO_COLOR}2e`;
+    pill.style.borderColor = `${NOTARIO_COLOR}99`;
+    pill.style.boxShadow = `0 2px 10px ${NOTARIO_COLOR}59`;
+  });
+  pill.addEventListener("mouseleave", () => {
+    pill.style.background = "";
+    pill.style.borderColor = `${NOTARIO_COLOR}48`;
+    pill.style.boxShadow = "";
+  });
+  return pill;
 }
 
 function buildPill(task: AgentTask, actions: ViewActions): HTMLElement {

@@ -1,11 +1,10 @@
-// SLATE v2 quick capture + clarification Q&A view — replaces the old chat view
-// in the island's "prompt" slot. Uses Coucou's native card, picker and bar:
+// SLATE v2 quick capture + clarification Q&A view — managed by Notario,
+// completely decoupled from Mochi's state:
 //   * Auto-fills clipboard text or screenshot on open (hash-deduplicated in Rust).
 //   * Picks Inbox (default, zero GPU) or an Antigravity project/conversation.
-//   * On Enter, folds immediately; if sent to a conversation, keeps Mochi
-//     "thinking" until SLATE's SSE (`slate-event` -> `note-updated`) reports:
-//       - `needs_clarification`: expands the island in amber/question mode to answer.
-//       - `ready`: plays finish chime + happy emote without opening the island.
+//   * On Enter, folds immediately; Notario appears dynamically in the notch and
+//     overview pill while notes are refining (`queued`/`processing`) or waiting
+//     for clarification (`needs_clarification`), and disappears when idle.
 
 import { h, svg, clear } from "./dom";
 import { ICONS } from "./icons";
@@ -15,8 +14,14 @@ import {
 } from "../core/bridge";
 import { Sound } from "../core/sound";
 import { State } from "../core/state";
+import { createNotarioVisual, type NotarioMood } from "../mochi/notario";
 import type { ViewActions, ViewHost } from "./views";
 import { t, tl } from "../i18n/i18n";
+
+/** Live flag exposed for the island/notch: true while Notario has active SLATE work. */
+export function isNotarioActive(): boolean {
+  return State.notario.is_notario_active;
+}
 
 interface TargetChoice {
   id: string | null;
@@ -26,7 +31,7 @@ interface TargetChoice {
 
 const inboxChoice = (): TargetChoice => ({ id: null, label: t("Inbox"), group: null });
 
-const WASH_CAPTURE = "rgba(99,102,241,0.5)";
+const WASH_CAPTURE = "rgba(139,92,246,0.52)";
 const WASH_CLARIFY = "rgba(245,158,11,0.55)";
 const PH_CAPTURE = "SLATE — Enter para enviar, Ctrl+V para captura…";
 const PH_CLARIFY = "Responde aquí — Enter para enviar…";
@@ -82,8 +87,11 @@ export function buildSlate(actions: ViewActions): ViewHost {
   const sendBtn = h("button", { class: "send-btn", title: tl("Send") }, svg(ICONS.arrowUp, 11));
   const bar = h("div", { class: "chat-bar slate-bar" }, input, sendBtn);
 
+  const notarioHero = createNotarioVisual(60, "hero");
+  const heroWrap = h("div", { class: "slate-hero" }, notarioHero.el);
+
   const body = h("div", { class: "chat-body slate-body" }, topRow, pickerEl, previewWrap, clarifyBox, bar);
-  const cardEl = h("div", { class: "card wash chat-card slate-card" }, body);
+  const cardEl = h("div", { class: "card wash chat-card slate-card" }, heroWrap, body);
   cardEl.style.setProperty("--wash", WASH_CAPTURE);
   const el = h("div", { class: "view" }, cardEl);
 
@@ -100,6 +108,8 @@ export function buildSlate(actions: ViewActions): ViewHost {
   let clarifyStep = 0;
   let clarifyAnswers: string[] = [];
   let thinkingFallback: number | null = null;
+  let flashMood: NotarioMood | null = null;
+  let flashTimer: number | null = null;
 
   function setStatus(text: string, isError = false) {
     statusNote.textContent = text;
@@ -165,30 +175,37 @@ export function buildSlate(actions: ViewActions): ViewHost {
     }
   }
 
-  function updateMochiOverride() {
-    const want = activeClarify || clarifyQueue.length > 0
+  function flashNotario(mood: "happy" | "error") {
+    if (flashTimer != null) window.clearTimeout(flashTimer);
+    flashMood = mood;
+    syncNotarioState();
+    flashTimer = window.setTimeout(() => {
+      flashTimer = null;
+      flashMood = null;
+      syncNotarioState();
+    }, 2400);
+  }
+
+  function syncNotarioState() {
+    const pendingCount = clarifyQueue.length;
+    const refiningCount = refiningIds.size;
+    const mood: NotarioMood = activeClarify || pendingCount > 0
       ? "question"
-      : refiningIds.size > 0
+      : refiningCount > 0
         ? "thinking"
-        : null;
-    if (want) {
-      if (State.stateOverride !== want) {
-        State.stateOverride = want;
-        State.notify();
-      }
-    } else if (State.stateOverride === "thinking" || State.stateOverride === "question") {
-      State.stateOverride = null;
-      State.notify();
-    }
+        : flashMood ?? "idle";
+    const is_notario_active = pendingCount > 0 || refiningCount > 0 || flashMood !== null;
+    notarioHero.setMood(mood, pendingCount);
+    State.setNotario({ is_notario_active, mood, pendingCount, refiningCount });
   }
 
   function armThinkingFallback() {
     if (thinkingFallback != null) window.clearTimeout(thinkingFallback);
-    // Safety cap so Mochi never stays stuck thinking if SLATE closes mid-refine.
+    // Safety cap so Notario never stays stuck thinking if SLATE closes mid-refine.
     thinkingFallback = window.setTimeout(() => {
       thinkingFallback = null;
       refiningIds.clear();
-      updateMochiOverride();
+      syncNotarioState();
     }, 180_000);
   }
 
@@ -225,7 +242,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
       if (!sameLen) resetClarifyDraft(note);
     }
     syncMode();
-    updateMochiOverride();
+    syncNotarioState();
 
     if (popNow && !State.paused && !State.pendingApproval) {
       Sound.play("blip");
@@ -355,7 +372,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
     if (activeClarify) {
       dismissedClarifyIds.add(activeClarify.id);
       removeFromClarifyQueue(activeClarify.id);
-      updateMochiOverride();
+      syncNotarioState();
     }
     actions.holdOpen(false);
     actions.collapse();
@@ -384,7 +401,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
         removeFromClarifyQueue(id);
         refiningIds.add(id);
         armThinkingFallback();
-        updateMochiOverride();
+        syncNotarioState();
       }
       return;
     }
@@ -393,10 +410,11 @@ export function buildSlate(actions: ViewActions): ViewHost {
       if (id) removeFromClarifyQueue(id);
       const wasTracked = id ? refiningIds.delete(id) : refiningIds.size > 0;
       if (refiningIds.size === 0) clearThinkingFallback();
-      updateMochiOverride();
       if (wasTracked && refiningIds.size === 0) {
         Sound.play("finish");
-        actions.emote("happy");
+        flashNotario("happy");
+      } else {
+        syncNotarioState();
       }
       return;
     }
@@ -405,10 +423,11 @@ export function buildSlate(actions: ViewActions): ViewHost {
       if (id) removeFromClarifyQueue(id);
       const wasTracked = id ? refiningIds.delete(id) : refiningIds.size > 0;
       if (refiningIds.size === 0) clearThinkingFallback();
-      updateMochiOverride();
       if (wasTracked) {
         Sound.play("error");
-        actions.emote("annoyed");
+        flashNotario("error");
+      } else {
+        syncNotarioState();
       }
     }
   });
@@ -447,7 +466,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
         removeFromClarifyQueue(targetNote.id);
         refiningIds.add(targetNote.id);
         armThinkingFallback();
-        updateMochiOverride();
+        syncNotarioState();
         if (activeClarify) {
           input.focus();
         } else {
@@ -491,7 +510,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
         const noteId = res?.note?.id;
         if (noteId) refiningIds.add(noteId);
         armThinkingFallback();
-        updateMochiOverride();
+        syncNotarioState();
       } else {
         Sound.play("approve");
       }
