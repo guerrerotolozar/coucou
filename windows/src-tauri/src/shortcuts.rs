@@ -58,7 +58,7 @@ const fn action(id: &'static str, keys: &'static str, on: bool, ported: bool) ->
 
 /// Same order as `ShortcutAction.allCases`.
 pub const ACTIONS: &[ActionDef] = &[
-    action("toggleIsland", "Ctrl+Alt+N", false, true),
+    action("toggleIsland", "Ctrl+Alt+N", true, true),
     action("openChat", "Ctrl+Alt+Space", true, true),
     action("goToAlert", "Ctrl+Alt+A", true, true),
     action("jumpToTerminal", "Ctrl+Alt+T", true, true),
@@ -765,9 +765,9 @@ mod tests {
 
     // testEnabledByDefault
     #[test]
-    fn only_the_island_toggle_is_off_by_default() {
+    fn all_actions_are_enabled_by_default() {
         for def in ACTIONS {
-            assert_eq!(def.enabled_by_default, def.id != "toggleIsland", "{}", def.id);
+            assert!(def.enabled_by_default, "{}", def.id);
         }
     }
 
@@ -868,7 +868,7 @@ mod tests {
         let alert = effective(find("goToAlert").unwrap(), &stored);
         assert_eq!(alert, Binding { keys: "Ctrl+Alt+A".into(), enabled: true });
         let toggle = effective(find("toggleIsland").unwrap(), &stored);
-        assert!(!toggle.enabled);
+        assert!(toggle.enabled);
         let plan = plan(&stored, never);
         let mute = plan.iter().find(|(d, _)| d.id == "muteToggle").unwrap();
         assert_eq!(mute.1.as_ref().unwrap_err().status, Status::Off);

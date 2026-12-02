@@ -21,7 +21,7 @@ tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros", "process"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 # Phone link (phone_link/): a TLS server for the Android app, off unless the user
 # turns it on. Every crate here is justified in docs/ANDROID_LINK.md.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -93,8 +93,8 @@ windows = { version = "0.61", features = [
   # Flow dictation's keyboard hook.
   "Win32_System_LibraryLoader",
 ] }
-# The clipboard for Flow dictation, kept out of the clipboard history. MIT/Apache-2.0.
-arboard = { version = "3.6", default-features = false }
+# The clipboard for Flow dictation and SLATE quick capture. MIT/Apache-2.0.
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Secret Service (GNOME Keyring, KWallet) over D-Bus, encrypted in transit.

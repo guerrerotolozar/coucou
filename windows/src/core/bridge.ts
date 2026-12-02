@@ -235,6 +235,22 @@ export const Bridge = {
   grabKeyboard: () => call<void>("grab_keyboard"),
   /** Captures bare Space / Left / Right while the expanded island has a media or agent pill focused. */
   setIslandKeys: (media: boolean, open: boolean) => call<void>("set_island_keys", { media, open }),
+  // ── SLATE v2 local inbox (src-tauri/src/slate.rs) ─────────────────────────
+  slateHealth: () => callOrThrow<{ ok: boolean; ollama_url?: string; ollama_model?: string }>("slate_health"),
+  slateTargets: () => callOrThrow<SlateTargets>("slate_targets"),
+  slateInspectClipboard: () => call<SlateClipboardCapture>("slate_inspect_clipboard"),
+  slateIngest: (payload: {
+    content?: string | null;
+    imageBase64?: string | null;
+    conversationId?: string | null;
+    clipHash?: string | null;
+  }) =>
+    callOrThrow<{ note?: { id?: string; status?: string } }>("slate_ingest", {
+      content: payload.content ?? null,
+      imageBase64: payload.imageBase64 ?? null,
+      conversationId: payload.conversationId ?? null,
+      clipHash: payload.clipHash ?? null,
+    }),
 
   reposition: () => call<void>("reposition"),
   fitZoom: (dpr: number) => call<boolean>("fit_zoom", { dpr }),
@@ -767,3 +783,27 @@ export async function onEvent<T>(name: string, handler: (payload: T) => void) {
   if (!IS_TAURI) return () => {};
   return listen<T>(name, (e) => handler(e.payload));
 }
+
+export interface SlateConversation {
+  id: string;
+  title: string;
+  project_name: string | null;
+  step_count?: number;
+}
+
+export interface SlateProject {
+  project_id: string;
+  name: string;
+  workspace_path?: string;
+  conversations: SlateConversation[];
+}
+
+export interface SlateTargets {
+  projects: SlateProject[];
+  orphans: SlateConversation[];
+}
+
+export type SlateClipboardCapture =
+  | { kind: "empty" }
+  | { kind: "text"; text: string; hash: string }
+  | { kind: "image"; data_url: string; hash: string };

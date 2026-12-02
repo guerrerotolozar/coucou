@@ -38,6 +38,7 @@ mod secrets;
 mod session_window;
 mod settings;
 mod shortcuts;
+mod slate;
 mod sounds;
 mod speech;
 mod spotify;
@@ -1149,11 +1150,16 @@ pub fn run() {
             update::update_dismiss,
             update::update_install,
             update::update_open_page,
+            slate::slate_health,
+            slate::slate_targets,
+            slate::slate_inspect_clipboard,
+            slate::slate_ingest,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
             secrets::warm_up();
             app.manage(phone_link::PhoneLink::new(handle.clone()));
+            slate::spawn_events(handle.clone());
             tray::build(&handle)?;
             // Before the island: see create_settings_window.
             create_settings_window(&handle);

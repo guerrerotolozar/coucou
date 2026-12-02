@@ -75,14 +75,14 @@ test("the descriptions the Wayland portal shows are the labels Settings shows", 
 });
 
 // testEnabledByDefault
-test("only the island toggle is off by default; the one not ported yet is reserved", () => {
+test("ported actions are enabled by default; the one not ported yet is reserved", () => {
   for (const d of SHORTCUTS) {
-    assert.equal(d.enabledByDefault, d.id !== "toggleIsland", d.id);
+    assert.equal(d.enabledByDefault, true, d.id);
     assert.equal(d.ported, d.id !== "attachFrontWindow", d.id);
   }
   assert.deepEqual(activeKeys({}).map(([id]) => id), [
-    "openChat", "goToAlert", "jumpToTerminal", "nextPill", "prevPill", "muteToggle", "desktopToggle",
-    "wardrobeToggle", "hideIsland", "showIsland", "openSettings",
+    "toggleIsland", "openChat", "goToAlert", "jumpToTerminal", "nextPill", "prevPill", "muteToggle",
+    "desktopToggle", "wardrobeToggle", "hideIsland", "showIsland", "openSettings",
   ]);
   // The Mac's ⌃⌥D, on the same letter.
   assert.equal(SHORTCUTS.find((d) => d.id === "desktopToggle").defaultKeys, "Ctrl+Alt+D");
@@ -423,11 +423,12 @@ test("island keys are read before the chat field sees them, and only while open"
   assert.equal(plain.prevented, false);
 });
 
-test("the island toggle opens with the keyboard, and closes an open island", () => {
+test("the island toggle (Ctrl+Alt+N) opens SLATE capture with keyboard, and closes it", () => {
   runGlobalShortcut(host, "toggleIsland", resume);
-  assert.deepEqual(did, ["resume", "alert:overview", "keyboard"]);
+  assert.deepEqual(did, ["resume", "alert:prompt", "keyboard"]);
   did = [];
   State.mode = "expanded";
+  State.view = "prompt";
   runGlobalShortcut(host, "toggleIsland", resume);
   assert.deepEqual(did, ["collapse"]);
 });
@@ -471,13 +472,13 @@ test("go to alert brings up the unified card: any agent's pill, a question as a 
   assert.deepEqual(sent("approval_answer"), []);
 });
 
-test("the island toggle opens on a waiting card, and folds it rather than dropping it", () => {
+test("the island toggle opens SLATE capture without dropping a pending approval", () => {
   State.pendingApproval = { requestId: "r1", sessionId: "s", pillId: "integration_claude", tool: "Bash", command: "ls" };
   runGlobalShortcut(host, "toggleIsland", resume);
-  assert.deepEqual(did, ["resume", "alert:approval", "keyboard"]);
+  assert.deepEqual(did, ["resume", "alert:prompt", "keyboard"]);
   did = [];
   State.mode = "expanded";
-  // The island's collapse() folds a waiting card (Island.foldApproval).
+  State.view = "prompt";
   runGlobalShortcut(host, "toggleIsland", resume);
   assert.deepEqual(did, ["collapse"]);
   assert.equal(State.pendingApproval.requestId, "r1");

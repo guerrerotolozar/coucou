@@ -1021,21 +1021,6 @@
       "ko": "완료! Claude Code 세션에서 다음 답이 오면 숫자가 나타나요.",
       "ja": "完了しました。数値は Claude Code セッションの次の返信のあとに表示されます。"
     },
-    "Drop": {
-      "zh-Hans": "拖放",
-      "hi": "छोड़ें",
-      "es": "Soltar",
-      "ar": "إفلات",
-      "fr": "Déposer",
-      "bn": "ড্রপ",
-      "pt-BR": "Soltar",
-      "ru": "Перетащить",
-      "id": "Letakkan",
-      "de": "Ablegen",
-      "tr": "Bırak",
-      "ko": "파일 놓기",
-      "ja": "ドロップ"
-    },
     "Enter the server address first.": {
       "zh-Hans": "请先输入服务器地址。",
       "hi": "पहले सर्वर का पता दर्ज करें।",

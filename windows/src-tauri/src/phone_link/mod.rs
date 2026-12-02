@@ -38,8 +38,8 @@ use crate::{island, log, pipe, recap, secrets, settings, Shared};
 use hub::{ApprovalIn, Host, Hub, SessionIn};
 use pairing::SecretStore;
 
-/// The port the pairing link offers; another is taken if it is busy.
-pub const DEFAULT_PORT: u16 = 47821;
+/// The port the pairing link offers; kept clear of SLATE (47821).
+pub const DEFAULT_PORT: u16 = 47822;
 
 /// The OS keystore (secrets.rs).
 struct Keystore;

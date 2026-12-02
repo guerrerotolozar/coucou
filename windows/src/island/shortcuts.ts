@@ -59,12 +59,11 @@ function focusPill(host: ShortcutHost, id: string | null, open: boolean) {
 export function runGlobalShortcut(host: ShortcutHost, action: string, resume: () => void) {
   switch (action) {
     case "toggleIsland":
-      if (State.mode === "expanded") {
+      if (State.mode === "expanded" && State.view === "prompt") {
         host.collapse();
       } else {
         resume();
-        // A waiting card is what the island opens on (State.defaultView).
-        host.alert(State.defaultView());
+        host.alert("prompt");
         host.grabKeyboard();
       }
       break;

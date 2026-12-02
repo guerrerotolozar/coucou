@@ -3990,3 +3990,103 @@ html[data-dir="rtl"] #views :is(.bubble, .reply .md-p, .reply .md-h, .reply .md-
   object-fit: cover;
   display: block;
 }
+
+/* ── SLATE v2 quick capture (views/slate.ts) ─────────────────────────────── */
+
+.slate-body {
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.slate-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.slate-target-btn {
+  max-width: 320px;
+}
+
+.slate-dot {
+  background: #22C55E;
+}
+
+.slate-status {
+  font: 400 11px var(--font);
+  color: rgba(255, 255, 255, 0.55);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slate-status.is-error {
+  color: #f87171;
+}
+
+.slate-body.picking .slate-thumb,
+.slate-body.picking .slate-bar {
+  display: none;
+}
+
+.slate-group {
+  padding: 6px 8px 2px;
+  font: 600 10px var(--font);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.42);
+}
+
+.slate-thumb {
+  display: none;
+  position: relative;
+  align-self: flex-start;
+  height: 54px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.slate-thumb.on {
+  display: inline-flex;
+}
+
+.slate-thumb-img {
+  height: 54px;
+  width: auto;
+  max-width: 160px;
+  object-fit: cover;
+  display: block;
+}
+
+.slate-thumb-clear {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.slate-bar {
+  align-items: flex-end;
+  padding: 6px 6px 6px 12px;
+}
+
+.slate-input {
+  resize: none;
+  line-height: 1.35;
+  min-height: 36px;
+  max-height: 76px;
+  padding: 4px 0;
+  font-family: var(--font);
+}
