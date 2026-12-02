@@ -66,10 +66,12 @@ export function buildSlate(actions: ViewActions): ViewHost {
 
   const clarifyBadge = h("span", { class: "slate-clarify-badge", text: "SLATE · Aclaración" });
   const clarifyTitle = h("span", { class: "slate-clarify-title" });
+  const clarifyBack = h("button", { class: "slate-clarify-skip slate-clarify-back", type: "button", text: "←" });
   const clarifySkip = h("button", { class: "slate-clarify-skip", type: "button", text: "Luego" });
-  const clarifyHead = h("div", { class: "slate-clarify-head" }, clarifyBadge, clarifyTitle, clarifySkip);
-  const clarifyQuestions = h("ol", { class: "slate-questions" });
-  const clarifyBox = h("div", { class: "slate-clarify" }, clarifyHead, clarifyQuestions);
+  const clarifyHead = h("div", { class: "slate-clarify-head" }, clarifyBadge, clarifyTitle, clarifyBack, clarifySkip);
+  const clarifyRaw = h("div", { class: "slate-clarify-raw" });
+  const clarifyQuestion = h("div", { class: "slate-clarify-q" });
+  const clarifyBox = h("div", { class: "slate-clarify" }, clarifyHead, clarifyRaw, clarifyQuestion);
 
   const input = h("textarea", {
     class: "chat-input slate-input",
@@ -95,6 +97,8 @@ export function buildSlate(actions: ViewActions): ViewHost {
   const clarifyQueue: SlateNote[] = [];
   const dismissedClarifyIds = new Set<string>();
   let activeClarify: SlateNote | null = null;
+  let clarifyStep = 0;
+  let clarifyAnswers: string[] = [];
   let thinkingFallback: number | null = null;
 
   function setStatus(text: string, isError = false) {
@@ -119,25 +123,44 @@ export function buildSlate(actions: ViewActions): ViewHost {
     targetBtn.classList.toggle("open", pickerOpen);
   }
 
+  function resetClarifyDraft(note: SlateNote | null) {
+    activeClarify = note;
+    clarifyStep = 0;
+    clarifyAnswers = note?.ai_questions?.map(() => "") ?? [];
+  }
+
   function syncMode() {
     if (activeClarify) {
       if (pickerOpen) closePicker();
       cardEl.style.setProperty("--wash", WASH_CLARIFY);
       body.classList.add("clarifying");
+      const questions = (activeClarify.ai_questions ?? []).map((q) => q.trim()).filter(Boolean);
+      const total = Math.max(questions.length, 1);
+      if (clarifyStep >= total) clarifyStep = total - 1;
+      const qLabel = total > 1 ? `SLATE · ${clarifyStep + 1}/${total}` : "SLATE · Aclaración";
       clarifyBadge.textContent = clarifyQueue.length > 1
-        ? `SLATE · Aclaración (1/${clarifyQueue.length})`
-        : "SLATE · Aclaración";
+        ? `${qLabel} · +${clarifyQueue.length - 1}`
+        : qLabel;
       const label = (activeClarify.ai_short_title || activeClarify.raw_content || "").trim();
-      clarifyTitle.textContent = label.length > 64 ? `${label.slice(0, 63)}…` : label;
-      clear(clarifyQuestions);
-      for (const q of activeClarify.ai_questions ?? []) {
-        const clean = q.trim();
-        if (clean) clarifyQuestions.append(h("li", { text: clean }));
-      }
-      input.placeholder = PH_CLARIFY;
+      clarifyTitle.textContent = label.length > 56 ? `${label.slice(0, 55)}…` : label;
+      clarifyBack.classList.toggle("on", clarifyStep > 0);
+
+      const raw = (activeClarify.raw_content || "").trim().replace(/\s+/g, " ");
+      clarifyRaw.textContent = raw;
+      clarifyRaw.classList.toggle("empty", !raw);
+
+      const currentQ = questions[clarifyStep] ?? "";
+      clarifyQuestion.textContent = total > 1 ? `${clarifyStep + 1}. ${currentQ}` : currentQ;
+
+      input.placeholder = clarifyStep < total - 1
+        ? `Respuesta ${clarifyStep + 1}/${total} — Enter para siguiente…`
+        : total > 1
+          ? `Respuesta ${clarifyStep + 1}/${total} — Enter para enviar…`
+          : PH_CLARIFY;
     } else {
       cardEl.style.setProperty("--wash", WASH_CAPTURE);
       body.classList.remove("clarifying");
+      clarifyBack.classList.remove("on");
       input.placeholder = PH_CAPTURE;
     }
   }
@@ -180,7 +203,7 @@ export function buildSlate(actions: ViewActions): ViewHost {
     const idx = clarifyQueue.findIndex((n) => n.id === id);
     if (idx !== -1) clarifyQueue.splice(idx, 1);
     if (activeClarify?.id === id) {
-      activeClarify = clarifyQueue[0] ?? null;
+      resetClarifyDraft(clarifyQueue[0] ?? null);
       syncMode();
     }
   }
@@ -194,8 +217,12 @@ export function buildSlate(actions: ViewActions): ViewHost {
     if (idx !== -1) clarifyQueue[idx] = note;
     else clarifyQueue.push(note);
 
-    if (!activeClarify || activeClarify.id === note.id) {
+    if (!activeClarify) {
+      resetClarifyDraft(note);
+    } else if (activeClarify.id === note.id) {
+      const sameLen = (activeClarify.ai_questions?.length ?? 0) === (note.ai_questions?.length ?? 0);
       activeClarify = note;
+      if (!sameLen) resetClarifyDraft(note);
     }
     syncMode();
     updateMochiOverride();
@@ -396,15 +423,25 @@ export function buildSlate(actions: ViewActions): ViewHost {
     if (activeClarify) {
       if (!content) return;
       const targetNote = activeClarify;
+      const questions = (targetNote.ai_questions ?? []).map((q) => q.trim()).filter(Boolean);
+      const total = Math.max(questions.length, 1);
+      clarifyAnswers[clarifyStep] = content;
+
+      if (clarifyStep < total - 1) {
+        clarifyStep += 1;
+        input.value = clarifyAnswers[clarifyStep] ?? "";
+        Sound.play("blip");
+        syncMode();
+        input.focus();
+        return;
+      }
+
+      const finalAnswers = clarifyAnswers.slice(0, total);
       sending = true;
       sendBtn.setAttribute("disabled", "true");
       Sound.play("send");
       try {
-        const single = (targetNote.ai_questions?.length ?? 0) === 1;
-        await Bridge.slateAnswer(
-          targetNote.id,
-          single ? { answers: [content] } : { content },
-        );
+        await Bridge.slateAnswer(targetNote.id, { answers: finalAnswers });
         input.value = "";
         dismissedClarifyIds.delete(targetNote.id);
         removeFromClarifyQueue(targetNote.id);
@@ -479,6 +516,18 @@ export function buildSlate(actions: ViewActions): ViewHost {
     input.focus();
   });
 
+  function stepBackClarify() {
+    if (!activeClarify || clarifyStep <= 0 || sending) return;
+    clarifyAnswers[clarifyStep] = input.value.trim();
+    clarifyStep -= 1;
+    input.value = clarifyAnswers[clarifyStep] ?? "";
+    Sound.play("blip");
+    syncMode();
+    input.focus();
+  }
+
+  clarifyBack.addEventListener("click", () => stepBackClarify());
+
   clarifySkip.addEventListener("click", () => {
     if (sending) return;
     dismissActiveClarify();
@@ -510,6 +559,9 @@ export function buildSlate(actions: ViewActions): ViewHost {
     if (ke.key === "Enter" && !ke.shiftKey) {
       ke.preventDefault();
       void submit();
+    } else if (ke.key === "Tab" && ke.shiftKey && activeClarify && clarifyStep > 0) {
+      ke.preventDefault();
+      stepBackClarify();
     } else if (ke.key === "Escape") {
       if (pickerOpen) {
         ke.preventDefault();

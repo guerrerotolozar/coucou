@@ -4156,19 +4156,40 @@ html[data-dir="rtl"] #views :is(.bubble, .reply .md-p, .reply .md-h, .reply .md-
   color: #fff;
 }
 
-.slate-questions {
-  margin: 0;
-  padding: 2px 0 0 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  overflow-y: auto;
-  max-height: 54px;
-  font: 400 11.5px/1.35 var(--font);
+.slate-clarify-back {
+  display: none;
+  padding: 2px 7px;
+}
+
+.slate-clarify-back.on {
+  display: inline-flex;
+}
+
+.slate-clarify-raw {
+  font: 400 10.5px/1.3 var(--font);
+  color: rgba(255, 255, 255, 0.56);
+  background: rgba(0, 0, 0, 0.24);
+  border-left: 2px solid rgba(245, 158, 11, 0.45);
+  border-radius: 4px;
+  padding: 3px 7px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.slate-clarify-raw.empty {
+  display: none;
+}
+
+.slate-clarify-q {
+  font: 500 12px/1.38 var(--font);
   color: #fef3c7;
+  overflow-y: auto;
+  max-height: 58px;
   scrollbar-width: none;
 }
 
-.slate-questions::-webkit-scrollbar {
+.slate-clarify-q::-webkit-scrollbar {
   display: none;
 }
