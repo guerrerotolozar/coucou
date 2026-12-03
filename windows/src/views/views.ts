@@ -9,6 +9,7 @@ import { State, type AgentTask } from "../core/state";
 import { washRGBA, type IslandViewName, type Wash } from "../core/layout";
 import { createMiniBot, pruneMiniBots } from "../mochi/minibots";
 import { buildSlate } from "./slate";
+import { buildVitals } from "./vitals";
 import { buildChoose, buildUpload, buildUploading } from "./upload";
 import { renderIntegrationCard, type IntegrationCardHooks } from "./integrations";
 import { highlightRow, listRows, openRow } from "./github";
@@ -128,6 +129,7 @@ function stack(padLeft: number, padRight: number, ...children: Node[]): HTMLElem
 export function buildHeader(actions: ViewActions): ViewHost {
   const tabHome = h("button", { class: "tab", title: tl("Overview"), onclick: () => go("overview") }, svg(ICONS.house, 17));
   const tabSlate = h("button", { class: "tab", title: "SLATE", onclick: () => go("prompt") }, svg(ICONS.bubbleRound, 19));
+  const tabVitals = h("button", { class: "tab", title: "Carga", onclick: () => go("vitals") }, svg(ICONS.gauge, 18, { stroke: 1.7 }));
 
   const gearBtn = h("button", { title: tl("Settings"), onclick: () => go("settings") }, svg(ICONS.gearLine, 18, { stroke: 1.6 }));
   const soundBtn = h("button", { title: tl("Mute"), onclick: () => actions.toggleSound() }, svg(ICONS.speakerLine, 18, { stroke: 1.6 }));
@@ -153,7 +155,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
   const el = h(
     "div",
     { id: "header" },
-    h("div", { class: "tabs" }, tabHome, tabSlate),
+    h("div", { class: "tabs" }, tabHome, tabSlate, tabVitals),
     h("div", { class: "header-actions" }, planPills, gearBtn, soundBtn, hideBtn, closeBtn),
   );
   const headerActions = el.lastElementChild as HTMLElement;
@@ -164,6 +166,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
       const v = State.view;
       tabHome.classList.toggle("on", v === "overview" || v === "empty");
       tabSlate.classList.toggle("on", v === "prompt");
+      tabVitals.classList.toggle("on", v === "vitals");
       gearBtn.classList.toggle("on", v === "settings");
       clear(gearBtn);
       gearBtn.append(v === "settings" ? svg(ICONS.gearFill, 18) : svg(ICONS.gearLine, 18, { stroke: 1.6 }));
@@ -889,6 +892,7 @@ export function buildViews(
   map.set("whatsNew", buildWhatsNew());
   map.set("launch", buildLaunch(actions));
   map.set("nowPlaying", buildNowPlayingCard());
+  map.set("vitals", buildVitals());
   // Not in the Windows v1: sending a file by email, window attach + web result.
   map.set("mail", buildPlaceholder(tl("Sending by email isn't in this version."), ""));
   map.set("searching", buildPlaceholder(tl("Claude is searching…"), ""));

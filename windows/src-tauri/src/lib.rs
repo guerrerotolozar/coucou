@@ -42,6 +42,7 @@ mod slate;
 mod sounds;
 mod speech;
 mod spotify;
+mod vitals;
 mod ytmusic;
 mod tray;
 mod update;
@@ -1156,6 +1157,7 @@ pub fn run() {
             slate::slate_ingest,
             slate::slate_pending_clarifications,
             slate::slate_answer,
+            vitals::vitals_snapshot,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

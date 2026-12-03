@@ -259,6 +259,9 @@ export const Bridge = {
       content: payload.content ?? null,
     }),
 
+  // ── Dual system load monitor (local PC + Torre Arturo) ────────────────────
+  vitalsSnapshot: () => call<VitalsSnapshot>("vitals_snapshot"),
+
   reposition: () => call<void>("reposition"),
   fitZoom: (dpr: number) => call<boolean>("fit_zoom", { dpr }),
 
@@ -824,4 +827,28 @@ export interface SlateNote {
   ai_agent_note?: string | null;
   ai_final_prompt?: string | null;
   raw_content?: string | null;
+}
+
+export interface LocalVitals {
+  cpu_pct: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_pct: number;
+}
+
+export interface RemoteVitals {
+  online: boolean;
+  cpu_pct: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  gpu_pct: number;
+  gpu_temp_c: number | null;
+  vram_used_gb: number;
+  vram_total_gb: number;
+  ollama_model: string | null;
+}
+
+export interface VitalsSnapshot {
+  local: LocalVitals;
+  remote: RemoteVitals;
 }

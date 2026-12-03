@@ -27,7 +27,8 @@ export type IslandViewName =
   | "update"
   | "whatsNew"
   | "launch"
-  | "nowPlaying";
+  | "nowPlaying"
+  | "vitals";
 
 export type BotStateName =
   | "idle"
@@ -107,6 +108,8 @@ export const VIEW_LAYOUTS: Record<IslandViewName, ViewLayout> = {
   launch: { height: 160, botX: 58, botY: null, botDiameter: 52, agentMode: "none" },
   // Track-change promo card: full-bleed song art + title/artist, no Mochi, no pills.
   nowPlaying: { height: 152, botX: 320, botY: 90, botDiameter: 0, agentMode: "none" },
+  // Dual system load monitor (local laptop + Torre Arturo), side-by-side cards, no Mochi.
+  vitals: { height: 160, botX: 320, botY: 90, botDiameter: 0, agentMode: "none" },
 };
 
 // The upload views above are only the fallback geometry. Once a file is actually

@@ -91,4 +91,10 @@ export const ICONS = {
   folder: "M3 6.6a2 2 0 0 1 2-2h4.3l2 2.2H19a2 2 0 0 1 2 2v8.6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.6z",
   // chevron.down (stroked)
   chevronDown: "M5.5 9 12 15.5 18.5 9",
+  // gauge / speedometer (stroked): system & server load header tab
+  gauge: "M4.5 16.5a8.5 8.5 0 1 1 15 0M12 13.5l3.6-4.2M12 14.5a1.2 1.2 0 1 0 0-2.4 1.2 1.2 0 0 0 0 2.4z",
+  // laptop (stroked): local PC half
+  laptop: "M5 6.5h14a1.5 1.5 0 0 1 1.5 1.5v8h-17V8A1.5 1.5 0 0 1 5 6.5zM2.5 17.5h19",
+  // server tower (stroked): Torre Arturo half
+  server: "M6.5 3.5h11a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5zM8.5 8h7M8.5 12h7M9 16.5h.01",
 } as const;
