@@ -183,22 +183,46 @@ export function buildSlate(actions: ViewActions): ViewHost {
   function syncNotarioState() {
     const pendingCount = clarifyQueue.length;
     const refiningCount = refiningIds.size;
+    const is_notario_active = Boolean(activeClarify || pendingCount > 0 || refiningCount > 0 || flashMood !== null);
+    State.setNotario({ is_notario_active, pendingCount, refiningCount });
+
+    if (!is_notario_active) {
+      State.removeTask(NOTARIO_PILL_ID);
+      return;
+    }
+
+    // Replicate OpenCode's on-demand invocation: appear in State.tasks (and
+    // therefore miniGrid / overview) only while SLATE has active work.
+    const task = State.upsertDynamicIntegration(NOTARIO_PILL_ID);
+    if (!task) return;
+
     let state: BotStateName = "idle";
     let badge: PillBadge | null = null;
+    let stepText = "";
     if (activeClarify || pendingCount > 0) {
       state = "question";
       badge = "approval";
+      stepText = pendingCount === 1
+        ? "1 nota por aclarar"
+        : `${Math.max(pendingCount, 1)} notas por aclarar`;
     } else if (refiningCount > 0) {
       state = "thinking";
+      stepText = refiningCount === 1
+        ? "Procesando 1 nota…"
+        : `Procesando ${refiningCount} notas…`;
     } else if (flashMood === "happy") {
       state = "finished";
       badge = "finished";
+      stepText = "Nota lista";
     } else if (flashMood === "error") {
       state = "error";
       badge = "error";
+      stepText = "Error en SLATE";
     }
-    const task = State.tasks.find((t) => t.id === NOTARIO_PILL_ID);
-    if (!task) return;
+
+    if (stepText && task.steps[task.steps.length - 1] !== stepText) {
+      State.appendStep(NOTARIO_PILL_ID, stepText);
+    }
     if (task.state !== state) State.updateTask(NOTARIO_PILL_ID, state);
     if ((task.pillBadge ?? null) !== badge) State.setPillBadge(NOTARIO_PILL_ID, badge);
   }

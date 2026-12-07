@@ -486,6 +486,7 @@ export function hasSessionTicker(task: AgentTask): boolean {
   // A pill made for an agent's session (Gemini CLI, Codex… not declared) only
   // exists while that session does: it keeps the ticker from the first event.
   if (task.source === "agent" && !task.isIntegration) return true;
+  if (task.id === "integration_notario" && (task.state !== "idle" || task.steps.length > 0)) return true;
   const category = pillDefinition(task.id)?.category;
   const isSession = category === "workspace" || category === "agent" ||
     (category == null && task.id.startsWith("agent_"));

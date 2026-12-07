@@ -17,6 +17,12 @@ import { Spotify, musicPlaying } from "./spotify";
 export type AgentSource = "claudeCode" | "n8n" | "agent";
 export type PillBadge = "approval" | "finished" | "error";
 
+export interface NotarioState {
+  is_notario_active: boolean;
+  pendingCount: number;
+  refiningCount: number;
+}
+
 export interface AgentTask {
   id: string;
   name: string;
@@ -285,6 +291,25 @@ class AppState {
   /** Outfit shown on Mochi while the pointer rests on a wardrobe button. */
   wardrobePreview: Outfit | null = null;
 
+  /** On-demand SLATE ("Notario") state, independent of Mochi and workspace pills. */
+  notario: NotarioState = {
+    is_notario_active: false,
+    pendingCount: 0,
+    refiningCount: 0,
+  };
+
+  setNotario(next: NotarioState) {
+    if (
+      next.is_notario_active === this.notario.is_notario_active &&
+      next.pendingCount === this.notario.pendingCount &&
+      next.refiningCount === this.notario.refiningCount
+    ) {
+      return;
+    }
+    this.notario = next;
+    this.notify();
+  }
+
   lastActivity = performance.now();
 
   settings: Settings = { ...DEFAULT_SETTINGS };
@@ -450,7 +475,11 @@ class AppState {
       const shouldLoad = def.id === d.mainPill || d.activeIntegrations.includes(def.id);
       const idx = this.tasks.findIndex((t) => t.id === def.id);
       if (shouldLoad && idx < 0) this.tasks.push(taskFor(def, this.settings.pillColors));
-      const busy = idx >= 0 && (this.tasks[idx].state !== "idle" || this.tasks[idx].steps.length > 0);
+      const busy = idx >= 0 && (
+        this.tasks[idx].state !== "idle" ||
+        this.tasks[idx].steps.length > 0 ||
+        (def.id === "integration_notario" && this.notario.is_notario_active)
+      );
       if (!shouldLoad && idx >= 0 && !busy) this.tasks.splice(idx, 1);
     }
     // A colour picked in Settings reaches the pills that are already up.
@@ -488,6 +517,21 @@ class AppState {
     this.clearSessionDiffs(id);
     if (this.focusId === id) this.focusId = this.tasks[0]?.id ?? this.mainPillId;
     this.notify();
+  }
+
+  /**
+   * Creates an integration pill dynamically on demand (like external agents
+   * such as OpenCode), inserted right after the main pill so it appears in the
+   * notch (`miniGrid`) only while active.
+   */
+  upsertDynamicIntegration(id: string): AgentTask | null {
+    const existing = this.tasks.find((x) => x.id === id);
+    if (existing) return existing;
+    const def = pillDefinition(id);
+    if (!def) return null;
+    const t = taskFor(def, this.settings.pillColors);
+    this.insertAfterMain(t);
+    return t;
   }
 
   /**

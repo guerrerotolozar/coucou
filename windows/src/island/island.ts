@@ -794,7 +794,10 @@ export class Island {
       integration_calcom: "https://app.cal.com/bookings",
     };
     if (task.id === CLAUDE_DESKTOP_ID) void Bridge.openClaudeDesktop();
-    else if (
+    else if (task.id === NOTARIO_PILL_ID) {
+      this.setView("prompt");
+      this.grabKeyboard();
+    } else if (
       task.id === "integration_claude" ||
       task.id === "agent_antigravity" ||
       task.id === "agent_opencode" ||
