@@ -109,6 +109,8 @@ export interface Settings {
   foldOnClickOutside: boolean;
   /** Date and time in the middle of the compact island. */
   showClock: boolean;
+  /** A click on an agent's pill brings its terminal or editor forward too. */
+  clickOpensWindow: boolean;
   /** What the closed island shows at the top of the screen (see core/closed.ts). */
   closedIsland: string;
   /** Mochi puts on headphones while he dances to music (Spotify or Now Playing). */
@@ -186,6 +188,7 @@ export const DEFAULT_SETTINGS: Settings = {
   alertsFromAllPills: false,
   foldOnClickOutside: true,
   showClock: false,
+  clickOpensWindow: false,
   closedIsland: "mochi",
   headphonesWithMusic: false,
   absenceInterval: 180,
