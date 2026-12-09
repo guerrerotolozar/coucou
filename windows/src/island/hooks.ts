@@ -182,6 +182,11 @@ interface HookPayload {
   rate_limits?: unknown;
   /** SubagentStart / SubagentStop: "Explore", "general-purpose"…; "" for Claude Code's own helpers. */
   agent_type?: string;
+  /** Optional subagent / parent markers so child sessions stay silent on Stop. */
+  is_subagent?: boolean;
+  is_main?: boolean;
+  parent_id?: string;
+  parent_session_id?: string;
 }
 
 const PROJECT_ALIASES: Record<string, string> = {
@@ -530,6 +535,10 @@ function handleHook(island: Island, payload: HookPayload) {
     }
 
     case "Stop": {
+      // Subagent completions stay silent so only the main session celebrates.
+      if (payload.is_subagent === true || payload.is_main === false || payload.parent_id || payload.parent_session_id) {
+        break;
+      }
       State.updateTask(agentId, "finished");
       // Claude Code puts the turn's answer in the Stop payload itself, so there is
       // no transcript to read (the relay does not even forward its path). Other
@@ -544,8 +553,14 @@ function handleHook(island: Island, payload: HookPayload) {
       Sound.play("finish");
       // A card waiting for an answer is never covered by another alert, and a finished
       // turn stays in compact mode instead of popping open over the active window.
-      if (showsAlert(agentId, focused)) surface("finished", false);
-      else State.setPillBadge(agentId, "finished");
+      // Reveal from hidden even when closedIsland is "time"/"mochi" so the happy
+      // Mochi completion is always visible without opening the expanded window.
+      if (showsAlert(agentId, focused)) {
+        if (State.mode === "hidden") island.reveal();
+        island.emote?.("happy");
+      } else {
+        State.setPillBadge(agentId, "finished");
+      }
       cancelStopTimer(agentId);
       stopTimers.set(
         agentId,

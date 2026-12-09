@@ -843,15 +843,28 @@ function permissionReply(permission, projectDir) {
   });
 }
 
+const childSessions = new Set();
+
+function handleOpenCodeEvent(event, dir) {
+  const props = event?.properties || {};
+  const sid = props.sessionID || props.info?.id || event?.data?.sessionID || event?.sessionID || '';
+  const parentId = props.info?.parentID || props.parentID || event?.data?.parentID || '';
+  if (parentId && sid) childSessions.add(sid);
+  const isChild = Boolean(parentId || (sid && childSessions.has(sid)));
+  if (event?.type === 'session.deleted' && sid) childSessions.delete(sid);
+  if (isChild) return;
+  const hook_event_name = EVENT_MAP[event?.type];
+  if (!hook_event_name) return;
+  forward(hook_event_name, {
+    session_id: sid,
+    cwd: dir || '',
+    is_main: true,
+  });
+}
+
 export const CoucouPlugin = async ({ directory } = {}) => ({
   event: async ({ event }) => {
-    const hook_event_name = EVENT_MAP[event?.type];
-    if (!hook_event_name) return;
-    const props = event?.properties || {};
-    forward(hook_event_name, {
-      session_id: props.sessionID || props.info?.id || '',
-      cwd: directory || '',
-    });
+    handleOpenCodeEvent(event, directory);
   },
   'tool.execute.before': async (input, output) => {
     forward('PreToolUse', {
@@ -900,13 +913,7 @@ export default {
       (async () => {
         try {
           for await (const event of ctx.event.subscribe()) {
-            const hook_event_name = EVENT_MAP[event?.type];
-            if (!hook_event_name) continue;
-            const props = event?.properties || {};
-            forward(hook_event_name, {
-              session_id: props.sessionID || props.info?.id || event?.data?.sessionID || event?.sessionID || '',
-              cwd: dir,
-            });
+            handleOpenCodeEvent(event, dir);
           }
         } catch {}
       })();

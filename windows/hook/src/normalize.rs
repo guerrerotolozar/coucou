@@ -121,9 +121,26 @@ pub fn fields(map: &mut Map<String, Value>, env: &dyn Fn(&str) -> Option<String>
     }
 }
 
+/// True when a payload explicitly identifies a subagent / child session.
+fn is_subagent_payload(map: &Map<String, Value>) -> bool {
+    if map.get("is_subagent").and_then(Value::as_bool) == Some(true)
+        || map.get("isSubagent").and_then(Value::as_bool) == Some(true)
+        || map.get("is_main").and_then(Value::as_bool) == Some(false)
+    {
+        return true;
+    }
+    ["parent_id", "parentId", "parentID", "parent_session_id", "parentSessionId", "parent_conversation_id", "parentConversationId"]
+        .iter()
+        .any(|k| non_empty_str(map, k).is_some())
+}
+
 /// The event once the payload is known: a stop that reports an error (Cursor's
-/// `status: "error"`) is a StopFailure.
+/// `status: "error"`) is a StopFailure, and a Stop from a subagent is downgraded
+/// to a silent SubagentStop so only the main session celebrates completion.
 pub fn refine(event: &str, map: &Map<String, Value>) -> String {
+    if event == "Stop" && is_subagent_payload(map) {
+        return "SubagentStop".into();
+    }
     if event == "Stop" && map.get("status").and_then(Value::as_str) == Some("error") {
         return "StopFailure".into();
     }
@@ -263,5 +280,16 @@ mod tests {
             assert_eq!(refine("Stop", &obj(json!({ "status": status }))), "Stop");
         }
         assert_eq!(refine("PreToolUse", &obj(json!({ "status": "error" }))), "PreToolUse");
+    }
+
+    #[test]
+    fn a_subagent_stop_is_downgraded_to_silent_subagent_stop() {
+        assert_eq!(refine("Stop", &obj(json!({ "is_subagent": true }))), "SubagentStop");
+        assert_eq!(refine("Stop", &obj(json!({ "isSubagent": true }))), "SubagentStop");
+        assert_eq!(refine("Stop", &obj(json!({ "is_main": false }))), "SubagentStop");
+        assert_eq!(refine("Stop", &obj(json!({ "parent_session_id": "sess-1" }))), "SubagentStop");
+        assert_eq!(refine("Stop", &obj(json!({ "parentID": "sess-2" }))), "SubagentStop");
+        assert_eq!(refine("Stop", &obj(json!({ "is_main": true }))), "Stop");
+        assert_eq!(refine("Stop", &obj(json!({ "parent_session_id": "" }))), "Stop");
     }
 }

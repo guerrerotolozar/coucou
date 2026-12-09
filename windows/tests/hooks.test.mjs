@@ -182,6 +182,27 @@ test("a finished session reveals compact without popping open, then goes idle af
   assert.equal(task().state, "idle");
 });
 
+test("a finished main session reveals compact even when closedIsland is time, without opening expanded", () => {
+  State.settings.closedIsland = "time";
+  hook({ hook_event_name: "Stop", coucou_agent: "antigravity" });
+  assert.equal(task("agent_antigravity")?.state, undefined);
+  // Focused main pill (Claude in this test harness) reveals compact on Stop when closedIsland is "time".
+  hook({ hook_event_name: "Stop", message: "all done" });
+  assert.equal(task().state, "finished");
+  assert.deepEqual(asked, ["reveal"]);
+});
+
+test("a subagent Stop stays silent and does not celebrate main session completion", () => {
+  hook({ hook_event_name: "SessionStart", cwd: "/p/proj" });
+  asked = [];
+  hook({ hook_event_name: "Stop", is_subagent: true, message: "sub done" });
+  assert.equal(task().state, "idle");
+  assert.deepEqual(asked, []);
+  hook({ hook_event_name: "Stop", parent_session_id: "main-1", message: "sub 2" });
+  assert.equal(task().state, "idle");
+  assert.deepEqual(asked, []);
+});
+
 test("an island a hook opens is marked as opened automatically", () => {
   hook({ hook_event_name: "PermissionRequest", request_id: "r1", tool_name: "Bash" });
   assert.deepEqual(alertOptions, [{ auto: true }]);
