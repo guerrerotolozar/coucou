@@ -152,6 +152,10 @@ export const PILL_CATALOG: readonly PillDefinition[] = [
   // Notario (SLATE v2 local assistant on http://127.0.0.1:47821).
   { id: "integration_notario", name: "Notario", color: "#8B5CF6", category: "service",
     subtitle: N_("Integration"), source: "n8n", support: "yes", connect: none },
+  // Yandex Music through the Windows system media controls
+  // (src-tauri/src/yandex_music.rs); it has no official Linux client.
+  { id: "integration_yandex_music", name: "Yandex Music", color: "#FFEE00", category: "service",
+    subtitle: N_("Integration"), source: "n8n", support: "windows", connect: none },
 ];
 
 /** The always-on pill unless the user picks another workspace tool. */

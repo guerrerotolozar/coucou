@@ -31,6 +31,8 @@ import { buildWhatsAppCard } from "./whatsapp";
 import { WHATSAPP_ID } from "../core/whatsapp";
 import { MAIL_ID } from "../core/mail";
 import { buildMailCard } from "./mail";
+import { buildYandexMusicCard, buildYandexMusicPill, type YandexMusicPillHost } from "./yandex-music";
+import { YANDEX_MUSIC_ID } from "../core/yandex-music";
 import type { Outfit, OutfitSelection } from "../mochi/wardrobe";
 import { language, t, tl, type Msg } from "../i18n/i18n";
 import type { ViewCommand } from "../island/shortcuts";
@@ -238,6 +240,8 @@ function buildOverview(actions: ViewActions): ViewHost {
     keyboard: (on) => actions.keyboard(on),
     holdOpen: (on) => actions.holdOpen(on),
   });
+  const yandexMusicCard = buildYandexMusicCard();
+  let yandexMusicPill: YandexMusicPillHost | null = null;
 
   const el = h("div", { class: "view overview" },
     h("div", { class: "left" }, left),
@@ -247,7 +251,7 @@ function buildOverview(actions: ViewActions): ViewHost {
   let pillIds = "";
   let detailOpen = false;
   let lastFocus: string | null = null;
-  let mode: "ticker" | "card" | "plan" | "diff" | "spotify" | "ytmusic" | "whatsapp" | "mail" | null = null;
+  let mode: "ticker" | "card" | "plan" | "diff" | "spotify" | "ytmusic" | "whatsapp" | "mail" | "yandex" | null = null;
   let cardKey = "";
   /** The list row highlighted at the last sync, to scroll only when it moves. */
   let shownSelection: number | null = null;
@@ -424,6 +428,14 @@ function buildOverview(actions: ViewActions): ViewHost {
           cardKey = "";
         }
         whatsappCard.sync();
+      } else if (task && task.id === YANDEX_MUSIC_ID) {
+        if (mode !== "yandex") {
+          clear(leftBody);
+          leftBody.append(yandexMusicCard.el);
+          mode = "yandex";
+          cardKey = "";
+        }
+        yandexMusicCard.sync();
       } else if (task) {
         const info = State.integrations[task.id];
         const key = [
@@ -456,6 +468,7 @@ function buildOverview(actions: ViewActions): ViewHost {
         pills.classList.toggle("solo", solo);
         clear(pills);
         mediaPills.length = 0;
+        yandexMusicPill = null;
         for (const t of others) {
           if (solo && isMediaPill(t.id)) {
             const p = buildSoloMediaCard(t, () => actions.setFocus(t.id));
@@ -465,6 +478,9 @@ function buildOverview(actions: ViewActions): ViewHost {
             const p = buildSpotifyPill(t, () => actions.setFocus(t.id));
             mediaPills.push(p);
             pills.append(p.el);
+          } else if (t.id === YANDEX_MUSIC_ID) {
+            yandexMusicPill = buildYandexMusicPill(t, () => actions.setFocus(t.id));
+            pills.append(yandexMusicPill.el);
           } else {
             const pill = buildPill(t, actions);
             if (solo) pill.classList.add("solo-agent");
@@ -474,6 +490,7 @@ function buildOverview(actions: ViewActions): ViewHost {
         pruneMiniBots();
       }
       for (const p of mediaPills) p.sync();
+      yandexMusicPill?.sync();
     },
   };
 }

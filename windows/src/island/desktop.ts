@@ -165,7 +165,7 @@ export class DesktopLink {
   }
 
   private push() {
-    const dancing = desktopDances(State.spotifyPlaying, State.effectiveState);
+    const dancing = desktopDances(State.spotifyPlaying || State.yandexMusicPlaying, State.effectiveState);
     const outfit = State.wardrobePreview ?? this.seasons.get(parseOutfit(State.settings.mochiOutfit));
     const snapshot: DesktopSnapshot = {
       state: State.effectiveState,

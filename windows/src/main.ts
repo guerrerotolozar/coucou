@@ -15,6 +15,8 @@ import { applySpotify, registerSpotifyHandlers } from "./island/spotify";
 import { registerWhatsAppHandlers } from "./island/whatsapp";
 import { registerRoomLink } from "./island/room";
 import { SPOTIFY_ID } from "./core/spotify";
+import { applyYandexMusic, registerYandexMusicHandlers } from "./island/yandex-music";
+import { YANDEX_MUSIC_ID } from "./core/yandex-music";
 import { Recap } from "./recap/recap";
 import { Updates } from "./island/update";
 import { WhatsNew } from "./whats-new/controller";
@@ -173,6 +175,7 @@ async function main() {
   registerVoiceHandlers();
   registerSpotifyHandlers(island);
   registerWhatsAppHandlers(island);
+  registerYandexMusicHandlers(island);
   // Mochi's room, in the Coucou window: fed only while it is on screen.
   registerRoomLink(island);
   // New versions: Rust offers the card, the island opens it when nothing else waits.
@@ -181,6 +184,9 @@ async function main() {
   if (State.settings.activeIntegrations.includes(SPOTIFY_ID)) {
     void Bridge.spotifyRefresh("spotify").then((s) => s && applySpotify(island, s, "spotify"));
     void Bridge.spotifyRefresh("ytmusic").then((s) => s && applySpotify(island, s, "ytmusic"));
+  }
+  if (State.settings.activeIntegrations.includes(YANDEX_MUSIC_ID)) {
+    void Bridge.yandexMusicRefresh().then((s) => s && applyYandexMusic(island, s));
   }
 
   // Monday recap: app start (greeting over), an agent starting work, waking up.

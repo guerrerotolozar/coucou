@@ -13,6 +13,7 @@ import type { Bindings } from "./shortcuts";
 import { DEFAULT_OUTFIT, type Outfit } from "../mochi/wardrobe";
 import { pillColor } from "./pill-colors";
 import { Spotify, musicPlaying } from "./spotify";
+import { YandexMusic, yandexMusicPlaying } from "./yandex-music";
 
 export type AgentSource = "claudeCode" | "n8n" | "agent";
 export type PillBadge = "approval" | "finished" | "error";
@@ -173,6 +174,8 @@ export interface Settings {
    * Settings → Android phone turns it on): whatever the page sends back is ignored.
    */
   phoneLink?: boolean;
+  /** Coucou wakes coucou-brain every 15 minutes (Memory › Sources); Rust owns it. */
+  brainWake?: boolean;
   /** The phone may chat through this computer's API keys. Rust owns it too. */
   phoneChat?: boolean;
   /** The phone may see session details (steps, last line, folder name, colour). Rust owns it too. */
@@ -340,6 +343,11 @@ class AppState {
   /** Spotify plays on a declared pill: Mochi dances (Linux; never on Windows yet). */
   get spotifyPlaying(): boolean {
     return musicPlaying(Spotify.state, sanitizeDeclared(this.settings, this.os).activeIntegrations);
+  }
+
+  /** Yandex Music plays on a declared pill: Mochi dances (Windows only). */
+  get yandexMusicPlaying(): boolean {
+    return yandexMusicPlaying(YandexMusic.state, sanitizeDeclared(this.settings, this.os).activeIntegrations);
   }
 
   get otherTasks(): AgentTask[] {

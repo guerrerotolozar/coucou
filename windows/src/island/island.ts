@@ -18,6 +18,7 @@ import { State, type AgentTask } from "../core/state";
 import {
   SPOTIFY_ID, YTMUSIC_ID, activeMusicTrack, isMediaPill, islandDances, mediaStore, playerForPill,
 } from "../core/spotify";
+import { YANDEX_MUSIC_ID, yandexIslandDances } from "../core/yandex-music";
 import { BotEngine, hexToRGB } from "../mochi/engine";
 import { Greeting } from "../mochi/greeting";
 import { createMiniBot, miniBotsBusy, pruneMiniBots, syncMiniBotStates, tickMiniBots } from "../mochi/minibots";
@@ -810,6 +811,7 @@ export class Island {
     else if (task.id === "integration_gitea") void Bridge.openGitea();
     else if (task.id === SPOTIFY_ID) void Bridge.spotifyOpen("spotify");
     else if (task.id === YTMUSIC_ID) void Bridge.spotifyOpen("ytmusic");
+    else if (task.id === YANDEX_MUSIC_ID) void Bridge.yandexMusicOpen();
     else if (urls[task.id]) void Bridge.openUrl(urls[task.id]);
   }
 
@@ -1711,15 +1713,23 @@ export class Island {
     // Headphones and dance belong exclusively to the media pill (Spotify / YouTube Music)
     // whenever the island is visible; in hidden ("solo Mochi") mode the single bot keeps
     // its normal behavior.
-    const focusIsMedia = isMediaPill(State.focusTask?.id ?? "");
+    const focusIsMedia = isMediaPill(State.focusTask?.id ?? "") || State.focusTask?.id === YANDEX_MUSIC_ID;
     const mainDances = !inSlate && (State.mode === "hidden" || focusIsMedia);
-    const dancing = mainDances && islandDances({
-      music: State.spotifyPlaying,
-      state: State.effectiveState,
-      mode: State.mode,
-      view: State.view,
-      focusId: State.focusTask?.id,
-    });
+    const dancing = mainDances && (
+      islandDances({
+        music: State.spotifyPlaying,
+        state: State.effectiveState,
+        mode: State.mode,
+        view: State.view,
+        focusId: State.focusTask?.id,
+      }) || yandexIslandDances({
+        music: State.yandexMusicPlaying,
+        state: State.effectiveState,
+        mode: State.mode,
+        view: State.view,
+        focusId: State.focusTask?.id,
+      })
+    );
     // Dancing to music, he puts headphones on if asked — on the music card too.
     const music = !inWardrobe && withMusic(outfit, dancing, State.settings.headphonesWithMusic) === "headphones";
     const change = outfitChange(this.engine.outfit, music ? "headphones" : showOutfit ? outfit : "none", this.engine.dancingLevel);
