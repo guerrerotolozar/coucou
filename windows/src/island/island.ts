@@ -42,6 +42,7 @@ import { DesktopLink } from "./desktop";
 import type { ViewCommand } from "./shortcuts";
 import { DRAG_THRESHOLD } from "../mochi/desktop-logic";
 import { Updates } from "./update";
+import { SmartHide } from "./smarthide";
 import { UPDATE_BLUE, showsUpdateHint } from "../whats-new/whats-new";
 
 const BOT_OVERHANG = 40;
@@ -433,6 +434,8 @@ export class Island {
   private wireFsm() {
     this.fsm.homeToPetitDelay = State.settings.autoCloseInterval;
     this.fsm.openOnHover = State.settings.openOnHover;
+    SmartHide.subscribe(() => this.applySmartHide());
+    SmartHide.start();
     this.fsm.onTransition = (from, to) => {
       // The greeting is over, however it ended: back to his desktop spot.
       if (from === "coucou" && to !== "coucou") this.desktop.launch();
@@ -614,6 +617,8 @@ export class Island {
   }
 
   reveal() {
+    // Smart hide: work events stay quiet; alerts come through alert().
+    if (SmartHide.active) return;
     this.fsm.reveal();
   }
 
@@ -634,6 +639,7 @@ export class Island {
 
   /** Music started playing: the compact island, without the peek sound (musicReveal). */
   revealSilently() {
+    if (SmartHide.active) return;
     this.silentReveal = true;
     this.fsm.reveal();
     this.silentReveal = false;
@@ -1039,7 +1045,8 @@ export class Island {
 
   /** The closed island stays on screen (anything but "hidden"), unless paused/hidden manually. */
   private get closedShows(): boolean {
-    return !State.paused && !this.peekSuppressClosed && closedIsland(State.settings.closedIsland) !== "hidden";
+    // Smart hide: only the invisible wake strip stays.
+    return !State.paused && !this.peekSuppressClosed && closedIsland(State.settings.closedIsland) !== "hidden" && !SmartHide.active;
   }
 
   private targetSize(): { w: number; h: number; r: number } {
@@ -1155,7 +1162,7 @@ export class Island {
   private scheduleClosedLife() {
     if (this.closedLife != null) window.clearTimeout(this.closedLife);
     this.closedLife = null;
-    if (State.mode !== "hidden" || State.paused || closedIsland(State.settings.closedIsland) !== "mochi") {
+    if (State.mode !== "hidden" || State.paused || closedIsland(State.settings.closedIsland) !== "mochi" || SmartHide.active) {
       this.closedLook = { x: 0, y: 0 };
       return;
     }
@@ -1902,6 +1909,23 @@ export class Island {
     if (this.clockEl.textContent !== text) this.clockEl.textContent = text;
   }
 
+  /** Smart hide began or ended: fold to the wake strip (unless busy), or bring the closed island back. */
+  private applySmartHide() {
+    const on = SmartHide.active;
+    // shortcut: a fixed 1 s after the pointer leaves (fsm.ts's 60 s otherwise), make it a setting if asked.
+    this.fsm.petitToHiddenDelay = on ? 1 : 60;
+    const busy = this.wasInIsland || this.fsm.pinned || State.pendingApproval != null
+      || this.fsm.state === "coucou" || this.uploadActive;
+    if (on && !busy && this.fsm.state !== "hidden") this.fsm.forceHidden();
+    this.closedKey = "";
+    this.updateClosed();
+    this.scheduleClosedLife();
+    if (State.mode === "hidden") {
+      this.animateGeometry(true);
+      if (this.collapsed) this.sendCollapsedSize(true);
+    }
+  }
+
   /** Applies settings coming from Rust at boot. */
   applySettings() {
     // The closed island may have changed: what it shows, or whether it shows.
@@ -1916,6 +1940,7 @@ export class Island {
     Sound.setVolume(State.settings.soundVolume);
     this.fsm.homeToPetitDelay = State.settings.autoCloseInterval;
     this.fsm.openOnHover = State.settings.openOnHover;
+    this.applySmartHide();
     State.notify();
     // ponytail: one timer for the life of the window; a minute is the clock's finest tick.
     this.clockTimer ??= window.setInterval(() => this.updateClock(), 10_000);

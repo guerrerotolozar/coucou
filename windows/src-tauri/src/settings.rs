@@ -132,6 +132,10 @@ pub struct Settings {
     pub agy_approvals_enabled: bool,
     /// Mochi puts on headphones while he dances to music. Off by default.
     pub headphones_with_music: bool,
+    /// Settings → General → Smart hide: the island folds away while another app is
+    /// full screen or a browser is in front on its display; alerts still show
+    /// (smart_hide.rs, src/island/smarthide.ts). Off by default. Windows only.
+    pub smart_hide: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -209,6 +213,7 @@ impl Default for Settings {
             closed_island: "mochi".into(),
             agy_approvals_enabled: false,
             headphones_with_music: false,
+            smart_hide: false,
         }
     }
 }
@@ -516,7 +521,8 @@ mod tests {
   "clickOpensWindow": true,
   "closedIsland": "music",
   "agyApprovalsEnabled": true,
-  "headphonesWithMusic": true
+  "headphonesWithMusic": true,
+  "smartHide": true
 }"##;
 
     fn custom() -> Value {
@@ -1062,6 +1068,7 @@ mod tests {
                 "closedIsland",
                 "agyApprovalsEnabled",
                 "headphonesWithMusic",
+                "smartHide",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -122,6 +122,8 @@ export interface Settings {
   closedIsland: string;
   /** Mochi puts on headphones while he dances to music (Spotify or Now Playing). */
   headphonesWithMusic: boolean;
+  /** Fold away while another app is full screen or a browser is in front (Windows, src/island/smarthide.ts). */
+  smartHide: boolean;
   absenceInterval: number;
   /** Declared pills next to the main one (at most 4), in the order they were added. */
   activeIntegrations: string[];
@@ -200,6 +202,7 @@ export const DEFAULT_SETTINGS: Settings = {
   clickOpensWindow: false,
   closedIsland: "mochi",
   headphonesWithMusic: false,
+  smartHide: false,
   absenceInterval: 180,
   activeIntegrations: [
     "integration_resend", "integration_n8n", "integration_vercel", "integration_github",
