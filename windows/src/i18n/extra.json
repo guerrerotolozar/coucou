@@ -4504,21 +4504,6 @@
       "ko": "최근 단계(아일랜드에 보이는 그대로라 명령이 들어갈 수 있어요), 마지막 줄, 프로젝트 폴더 이름, 색상을 보내요. 경로는 절대 안 보내요.",
       "ja": "直近のステップ（アイランドの表示と同じなので、コマンドを含むことがあります）、最終行、プロジェクトのフォルダ名、色を送ります。パスは送りません。"
     },
-    "Show the files an agent changed on the phone": {
-      "zh-Hans": "在手机上显示智能体修改过的文件",
-      "hi": "फ़ोन पर वे फ़ाइलें दिखाएँ जिन्हें एजेंट ने बदला",
-      "es": "Mostrar en el teléfono los archivos que un agente ha cambiado",
-      "ar": "عرض الملفات التي غيّرها الوكيل على الهاتف",
-      "fr": "Afficher sur le téléphone les fichiers qu'un agent a modifiés",
-      "bn": "এজেন্ট যে ফাইলগুলো বদলেছে সেগুলো ফোনে দেখান",
-      "pt-BR": "Mostrar no celular os arquivos que um agente alterou",
-      "ru": "Показывать на телефоне файлы, изменённые агентом",
-      "id": "Tampilkan file yang diubah agen di ponsel",
-      "de": "Vom Agenten geänderte Dateien auf dem Telefon anzeigen",
-      "tr": "Ajanın değiştirdiği dosyaları telefonda göster",
-      "ko": "휴대폰에서 에이전트가 바꾼 파일 보기",
-      "ja": "エージェントが変更したファイルをスマートフォンに表示"
-    },
     "The phone lists the files each agent changed and, when you tap one, shows what changed in it (200 lines at most, long lines cut). File names and lines go only to your paired phone, over the pinned encrypted link, and only when it asks.": {
       "zh-Hans": "手机会列出每个智能体修改过的文件，点按某个文件即可查看其中的改动（最多 200 行，过长的行会被截断）。文件名和内容只会在手机请求时，通过已固定证书的加密连接发送给已配对的手机。",
       "hi": "फ़ोन हर एजेंट की बदली हुई फ़ाइलों की सूची दिखाता है और किसी फ़ाइल पर टैप करने पर उसमें हुए बदलाव दिखाता है (अधिकतम 200 पंक्तियाँ, लंबी पंक्तियाँ कटी हुई)। फ़ाइल के नाम और पंक्तियाँ केवल आपके जोड़े गए फ़ोन को, पिन किए गए एन्क्रिप्टेड लिंक से, और केवल उसके माँगने पर जाती हैं।",
@@ -4548,21 +4533,6 @@
       "tr": "Telefon, Claude ve Codex planlarını ne kadar kullandığını ve ne zaman sıfırlandıklarını gösterir: buradaki araçlarla aynı yüzdeler, başka hiçbir şey.",
       "ko": "휴대폰에 Claude·Codex 요금제를 얼마나 썼는지, 언제 초기화되는지 보여 줘요. 여기 모찌들과 같은 퍼센트만, 그 외엔 아무것도 안 보내요.",
       "ja": "スマートフォンに Claude と Codex のプランの使用量とリセット時期が表示されます。ここのピルと同じ割合だけで、それ以外は送りません。"
-    },
-    "Show my weekly recap on the phone": {
-      "zh-Hans": "在手机上显示我的每周回顾",
-      "hi": "फ़ोन पर मेरा साप्ताहिक सारांश दिखाएँ",
-      "es": "Mostrar en el teléfono mi resumen semanal",
-      "ar": "عرض ملخصي الأسبوعي على الهاتف",
-      "fr": "Afficher sur le téléphone mon récap de la semaine",
-      "bn": "ফোনে আমার সাপ্তাহিক সারাংশ দেখান",
-      "pt-BR": "Mostrar no celular meu resumo semanal",
-      "ru": "Показывать на телефоне мой итог недели",
-      "id": "Tampilkan rekap mingguan saya di ponsel",
-      "de": "Meine Wochenübersicht auf dem Telefon anzeigen",
-      "tr": "Haftalık özetimi telefonda göster",
-      "ko": "iPhone에서 내 주간 리캡 보기",
-      "ja": "週間まとめをスマートフォンに表示"
     },
     "The phone shows last week's recap: time coding, sessions, files, lines, commands, permissions and the agent you used most. Counts only. The project's name is added only if you also show session details.": {
       "zh-Hans": "手机会显示上周的回顾：编程时长、会话、文件、行数、命令、权限，以及您用得最多的代理。只有数字。只有在您同时开启会话详情时，才会加上项目名称。",
@@ -8643,6 +8613,36 @@
       "tr": "settings.json zaten doğru. Coucou, coucou-brain sunucusunu claude mcp remove ile Claude Code'dan kaldırır.",
       "ko": "settings.json은 이미 맞아요. Coucou가 claude mcp remove로 coucou-brain 서버를 Claude Code에서 빼요.",
       "ja": "settings.json はすでに正しい状態です。Coucou が claude mcp remove で coucou-brain サーバーを Claude Code から外します。"
+    },
+    "This uses your own Claude account: Claude reads your past sessions (about {0} here), at most {1} a day, and it counts against your Claude usage limit. You can stop it at any time.": {
+      "zh-Hans": "这会使用你自己的 Claude 账户：Claude 会读取你过去的会话（这里约 {0} 个），每天最多 {1} 个，并计入你的 Claude 用量上限。你可以随时停止。",
+      "hi": "यह आपके अपने Claude खाते का उपयोग करता है: Claude आपके पिछले सेशन पढ़ेगा (यहाँ लगभग {0}), रोज़ाना अधिकतम {1}, और यह आपकी Claude उपयोग सीमा में गिना जाएगा। आप इसे कभी भी रोक सकते हैं।",
+      "es": "Esto usa tu propia cuenta de Claude: Claude lee tus sesiones pasadas (unas {0} aquí), como máximo {1} al día, y cuenta para tu límite de uso de Claude. Puedes detenerlo en cualquier momento.",
+      "ar": "يستخدم هذا حساب Claude الخاص بك: يقرأ Claude جلساتك السابقة (حوالي {0} هنا) بحد أقصى {1} يوميًا، ويُحتسب ضمن حد استخدام Claude الخاص بك. يمكنك إيقافه في أي وقت.",
+      "fr": "Cela utilise votre propre compte Claude : Claude lit vos sessions passées (environ {0} ici), au plus {1} par jour, et cela compte dans votre limite d'utilisation de Claude. Vous pouvez l'arrêter à tout moment.",
+      "bn": "এটি আপনার নিজের Claude অ্যাকাউন্ট ব্যবহার করে: Claude আপনার আগের সেশনগুলো পড়বে (এখানে প্রায় {0}টি), দিনে সর্বোচ্চ {1}টি, এবং এটি আপনার Claude ব্যবহারের সীমায় গণনা হবে। আপনি যেকোনো সময় থামাতে পারেন।",
+      "pt-BR": "Isso usa sua própria conta do Claude: o Claude lê suas sessões passadas (cerca de {0} aqui), no máximo {1} por dia, e conta no seu limite de uso do Claude. Você pode parar a qualquer momento.",
+      "ru": "Используется ваша собственная учётная запись Claude: Claude читает ваши прошлые сессии (здесь около {0}), не более {1} в день, и это расходует ваш лимит использования Claude. Остановить можно в любой момент.",
+      "id": "Ini memakai akun Claude Anda sendiri: Claude membaca sesi lama Anda (sekitar {0} di sini), paling banyak {1} per hari, dan dihitung dalam batas penggunaan Claude Anda. Anda bisa menghentikannya kapan saja.",
+      "de": "Das nutzt Ihr eigenes Claude-Konto: Claude liest Ihre früheren Sitzungen (hier etwa {0}), höchstens {1} pro Tag, und es zählt auf Ihr Claude-Nutzungslimit. Sie können es jederzeit stoppen.",
+      "tr": "Bu, kendi Claude hesabınızı kullanır: Claude geçmiş oturumlarınızı okur (burada yaklaşık {0}), günde en fazla {1}, ve bu Claude kullanım sınırınızdan sayılır. İstediğiniz zaman durdurabilirsiniz.",
+      "ko": "본인의 Claude 계정을 사용합니다. Claude가 지난 세션을 읽으며(여기 약 {0}개) 하루 최대 {1}개이고, Claude 사용 한도에 포함됩니다. 언제든지 중지할 수 있습니다.",
+      "ja": "ご自身の Claude アカウントを使います。Claude が過去のセッション（ここでは約 {0} 件）を 1 日に最大 {1} 件読み、Claude の利用上限に含まれます。いつでも停止できます。"
+    },
+    "Summing up {0} of {1} conversations…": {
+      "zh-Hans": "正在总结第 {0} / {1} 个对话…",
+      "hi": "{1} में से {0} बातचीत का सार बन रहा है…",
+      "es": "Resumiendo la conversación {0} de {1}…",
+      "ar": "جارٍ تلخيص المحادثة {0} من {1}…",
+      "fr": "Résumé de la conversation {0} sur {1}…",
+      "bn": "{1}টির মধ্যে {0} নম্বর কথোপকথনের সারাংশ হচ্ছে…",
+      "pt-BR": "Resumindo a conversa {0} de {1}…",
+      "ru": "Подводится итог разговора {0} из {1}…",
+      "id": "Meringkas percakapan {0} dari {1}…",
+      "de": "Fasse Unterhaltung {0} von {1} zusammen…",
+      "tr": "{1} konuşmadan {0}. özetleniyor…",
+      "ko": "대화 {1}개 중 {0}번째 요약 중…",
+      "ja": "{1} 件中 {0} 件目の会話を要約中…"
     }
   }
 }

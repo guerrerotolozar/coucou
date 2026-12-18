@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Chat from your Android phone through your Mac** *(macOS, GitHub build)* — with its own switch, off by default: the phone talks to the model your Mac's chat uses, with the Mac's key, which never leaves it. Text only
+- **Your Android phone sees more of your Mac** *(macOS, GitHub build)* — Mochi's outfit follows the Mac's, and new switches in Settings → Android phone (all off by default) show the files an agent changed, last week's recap and the service cards you tick
+- **Start a task and search your memory from your Android phone** *(macOS, GitHub build)* — Settings → Android phone has two new switches, both off by default: the phone can start Claude Code, Codex, Cursor Agent or Antigravity in a project you worked in lately, and search your memory (it gets titles and short excerpts, never a whole conversation)
 - **Yandex Music pill** *(macOS, GitHub build)* — title and artist, a progress bar you drag to seek, play/pause and previous/next, read from the system's Now Playing (no permission, no account; no cover or volume), and Mochi dances while it plays
 - **Mochis: memory and Ship Log work again** *(Memory, Mochis)* — the hourly memory and the Mochis now find Claude Code where its installer puts it (`~/.local/bin`) even when the background task's PATH leaves it out: every session had been failing with `spawnSync claude ENOENT`, so the memory stopped growing and Ship Log had nothing to write from
 - **Ship Log and the briefs read what was merged on GitHub** — the commits of the week are read from the remote's default branch after a fetch, not only from your local copy, which is often behind
@@ -50,6 +53,12 @@ Fixes:
 - **Mochi on the desktop stays above your windows** after he flies back (#1252 by @tatsuki26)
 - **An island opened by an alert folds again** after the auto-close delay (#1253 by @tatsuki26)
 - **Coucou finds brain when Node comes from nvm** with a short default alias such as `22` (#1254 by @nicolas-de-letter)
+
+## Windows and Linux 0.8.4 — December 15, 2026
+
+- **The memory no longer spends your Claude limit in the background** — Coucou used to read your whole history of Claude Code sessions on its own, with no limit and no question, as soon as the memory was set up. Now the background run does nothing at the default depth (Search only); choosing Live digest or Full backfill asks first, saying that it uses your own Claude account. It then reads at most 20 sessions a day (`dailyLimit`), only one run at a time, and stops after three failures in a row or when Claude says a limit is reached, in more of the ways Claude says it (coucou-brain 0.16.1: **Update brain** in Memory › Sources, or `npm install -g coucou-brain@latest`) The Memory page shows *Summing up 3 of 20 conversations…* with a Stop button, and turning the switch off or closing Coucou ends a run in progress, with the `claude` calls it started.
+- **Connecting Claude Code on Windows** — Connect no longer fails with `spawn EINVAL` when Claude Code was installed with npm: brain now starts Claude Code's own `claude.exe` (or the script behind `claude.cmd`) instead of the `.cmd` shim, and skips a `.cmd` left behind by an older install (coucou-brain 0.16.1)
+- **A Graph you can read with a young memory** — with a few hundred memories, the stars spread over the whole disc instead of crowding the black hole, they're bigger, with a soft halo, and each project's name shows from 3 memories. The first frame is drawn right away, so the Graph never opens on a black screen
 
 ## Windows and Linux 0.8.3 — December 10, 2026
 

@@ -803,6 +803,12 @@ fn brain_set_secret(which: String, value: String) -> Result<(), String> {
     brain::set_secret(&which, &value)
 }
 
+/// The Stop button: ends the digest running now (the switch stays as it is).
+#[tauri::command]
+fn brain_stop_digest() -> usize {
+    brain::stop_all()
+}
+
 /// Coucou wakes brain or not (Memory's settings).
 #[tauri::command]
 fn brain_set_wake(app: AppHandle, shared: State<Shared>, on: bool) -> Result<(), String> {
@@ -814,6 +820,9 @@ fn brain_set_wake(app: AppHandle, shared: State<Shared>, on: bool) -> Result<(),
     settings::save(&settings).map_err(|e| e.to_string())?;
     if on {
         brain::start(app);
+    } else {
+        // The switch also ends a digest already running.
+        brain::stop_all();
     }
     Ok(())
 }
@@ -1204,6 +1213,7 @@ pub fn run() {
             ingest_file,
             pick_drop_file,
             ingest_clipboard_image,
+            brain_stop_digest,
             secret_present,
             claude_ready,
             subscription_status,
@@ -1418,6 +1428,8 @@ pub fn run() {
             // Withdraw the phone link's announcement on the local network before the process ends.
             if let tauri::RunEvent::Exit = event {
                 phone_link::stop_on_exit(app);
+                // A digest started by Coucou ends with it: it spends the user's Claude limit.
+                brain::stop_all();
                 notes::shutdown(app);
                 // GOWA started by Coucou stops with it; the conversations were only in memory.
                 whatsapp::shutdown();
