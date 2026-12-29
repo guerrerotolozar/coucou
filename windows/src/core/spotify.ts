@@ -8,6 +8,10 @@ import type { BotStateName, IslandMode, IslandViewName } from "./layout";
 export const SPOTIFY_ID = "integration_spotify";
 /** SpotifyController.green. */
 export const SPOTIFY_GREEN = "#1DB954";
+export const YTMUSIC_ID = "integration_ytmusic";
+export const YTMUSIC_RED = "#FF0033";
+
+export type MediaPlayerId = "spotify" | "ytmusic";
 
 export interface SpotifyTrack {
   /** spotify:track:…, spotify:episode:…, spotify:ad:… */
@@ -47,9 +51,29 @@ export const Spotify = {
   artwork: null as { artUrl: string; dataUrl: string } | null,
 };
 
+/** YTM Hybrid (ytm-hybrid.exe) shares the exact same state shape. */
+export const YTMusic = {
+  state: { ...IDLE_SPOTIFY } as SpotifyState,
+  artwork: null as { artUrl: string; dataUrl: string } | null,
+};
+
+export function mediaStore(player: MediaPlayerId = "spotify") {
+  return player === "ytmusic" ? YTMusic : Spotify;
+}
+
+export function playerForPill(id: string | null | undefined): MediaPlayerId | null {
+  if (id === SPOTIFY_ID) return "spotify";
+  if (id === YTMUSIC_ID) return "ytmusic";
+  return null;
+}
+
+export function isMediaPill(id: string | null | undefined): boolean {
+  return playerForPill(id) != null;
+}
+
 /** The cover to show for the current track, if it has arrived. */
-export function currentArtwork(s: SpotifyState = Spotify.state): string | null {
-  const art = Spotify.artwork;
+export function currentArtwork(s: SpotifyState = Spotify.state, player: MediaPlayerId = "spotify"): string | null {
+  const art = mediaStore(player).artwork;
   return art && s.track?.artUrl && art.artUrl === s.track.artUrl ? art.dataUrl : null;
 }
 
@@ -92,8 +116,8 @@ export function volumeLevel(volume: number): 0 | 1 | 2 | 3 {
 }
 
 /** Music is playing on a declared Spotify pill. */
-export function musicPlaying(s: SpotifyState, activeIntegrations: readonly string[]): boolean {
-  return s.playing && s.track != null && activeIntegrations.includes(SPOTIFY_ID);
+export function musicPlaying(s: SpotifyState, activeIntegrations: readonly string[], pillId: string = SPOTIFY_ID): boolean {
+  return s.playing && s.track != null && activeIntegrations.includes(pillId);
 }
 
 /** The states Mochi dances in; the rest (an alert, an error, sleep) win. */
@@ -112,7 +136,7 @@ export function islandDances(o: {
 }): boolean {
   if (!o.music || !DANCE_STATES.has(o.state)) return false;
   if (o.mode === "compact") return true;
-  return o.mode === "expanded" && o.view === "overview" && o.focusId === SPOTIFY_ID;
+  return o.mode === "expanded" && o.view === "overview" && isMediaPill(o.focusId);
 }
 
 /** Mochi on the desktop: the compact island's rules (DesktopMochi.swift). */

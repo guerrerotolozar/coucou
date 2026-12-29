@@ -408,9 +408,21 @@ pub fn make_non_activating(win: &WebviewWindow) {
     }
 }
 
-/// A keyboard shortcut opened the island: activating it is enough here.
+/// A keyboard shortcut opened the island for typing: enable activation and move
+/// WebView2 focus programmatically on the UI thread (no SWP_FRAMECHANGED or
+/// foreground-window hijacking).
 pub fn grab_keyboard(win: &WebviewWindow) {
     set_activating(win, true);
+    let w = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let _ = w.set_focus();
+        let _ = w.with_webview(move |wv| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+            unsafe {
+                let _ = wv.controller().MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        });
+    });
 }
 
 /// Temporarily allow activation so a text field inside the island can be typed in.
@@ -683,6 +695,43 @@ fn focus_app(exe: &str) -> bool {
 /// The Claude desktop app: brought forward when it runs (Claude Code's own
 /// `claude.exe` has no window of its own, so it is never the one picked),
 /// started from the Squirrel path or its registered MSIX protocol otherwise.
+fn ytm_hybrid_exe_path() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let exe = std::path::PathBuf::from(local)
+        .join("Programs")
+        .join("YTM Hybrid")
+        .join("ytm-hybrid.exe");
+    exe.is_file().then_some(exe)
+}
+
+/// True when `ytm-hybrid.exe` is running or installed at its standard path.
+pub fn ytmusic_installed() -> bool {
+    process_running("ytm-hybrid.exe") || ytm_hybrid_exe_path().is_some()
+}
+
+/// Focuses a running `ytm-hybrid.exe` window, or launches it if installed.
+pub fn open_ytmusic() -> bool {
+    let hybrid_pids: Vec<u32> = process_table()
+        .into_iter()
+        .filter(|(_, p)| p.exe.eq_ignore_ascii_case("ytm-hybrid.exe"))
+        .map(|(pid, _)| pid)
+        .collect();
+    if let Some((hwnd, _, _)) = top_windows()
+        .into_iter()
+        .find(|(_, owner, _)| hybrid_pids.contains(owner))
+    {
+        return bring_forward(hwnd);
+    }
+    let Some(exe) = ytm_hybrid_exe_path() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().is_ok()
+}
+
 pub fn open_claude_desktop() -> bool {
     open_claude_with(
         || focus_app("claude.exe"),

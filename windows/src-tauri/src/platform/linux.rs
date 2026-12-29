@@ -240,6 +240,15 @@ pub fn process_running(_exe: &str) -> bool {
     false
 }
 
+/// YTM Hybrid is a Windows desktop client.
+pub fn ytmusic_installed() -> bool {
+    false
+}
+
+pub fn open_ytmusic() -> bool {
+    false
+}
+
 /// What the variables Coucou sets for itself (prepare_environment) were when it
 /// started, so its children get the user's own values back.
 static INHERITED: std::sync::OnceLock<Vec<(&'static str, Option<std::ffi::OsString>)>> = std::sync::OnceLock::new();
