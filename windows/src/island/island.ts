@@ -15,12 +15,13 @@ import {
 } from "../core/layout";
 import { Sound } from "../core/sound";
 import { State, type AgentTask } from "../core/state";
-import { SPOTIFY_ID, Spotify, islandDances } from "../core/spotify";
+import { SPOTIFY_ID, Spotify, YTMUSIC_ID, YTMusic, isMediaPill, islandDances } from "../core/spotify";
+import { NOTARIO_PILL_ID } from "../views/slate";
 import { YANDEX_MUSIC_ID, yandexIslandDances } from "../core/yandex-music";
 import { BotEngine, hexToRGB } from "../mochi/engine";
 import { Greeting } from "../mochi/greeting";
-import { createMiniBot, pruneMiniBots, syncMiniBotStates, tickMiniBots } from "../mochi/minibots";
-import { SeasonCache, parseOutfit } from "../mochi/wardrobe";
+import { createMiniBot, miniBotsBusy, pruneMiniBots, syncMiniBotStates, tickMiniBots } from "../mochi/minibots";
+import { SeasonCache, parseOutfit, resolvePillOutfit } from "../mochi/wardrobe";
 import { glowColor } from "../mochi/skin-outfits";
 import { UploadCanvas } from "../upload/canvas";
 import { USC, UploadSeq, uploadProgressCurve } from "../upload/sequence";
@@ -270,7 +271,12 @@ export class Island {
         // WhatsApp Desktop at the open conversation; WhatsApp Web when it isn't installed.
         else if (task.id === "integration_whatsapp") void Bridge.whatsappOpenApp();
         else if (task.id === "integration_gitea") void Bridge.openGitea();
-        else if (task.id === SPOTIFY_ID) void Bridge.spotifyOpen();
+        else if (task.id === SPOTIFY_ID) void Bridge.spotifyOpen("spotify");
+        else if (task.id === YTMUSIC_ID) void Bridge.spotifyOpen("ytmusic");
+        else if (task.id === NOTARIO_PILL_ID) {
+          this.setView("prompt");
+          this.grabKeyboard();
+        }
         else if (task.id === YANDEX_MUSIC_ID) void Bridge.yandexMusicOpen();
         else if (urls[task.id]) void Bridge.openUrl(urls[task.id]);
       },
@@ -341,6 +347,7 @@ export class Island {
         this.engine.triggerEmote("happy");
         this.collapse();
       },
+      alertSlate: () => this.alert("prompt"),
       holdOpen: (on) => {
         if (this.holdingOpen === on) return;
         this.holdingOpen = on;
@@ -593,6 +600,32 @@ export class Island {
 
   reveal() {
     this.fsm.reveal();
+  }
+
+  foldToClosed() {
+    this.fsm.forceHidden();
+  }
+
+  showClosed() {
+    this.updateClosed();
+    this.animateGeometry(true);
+    this.updateWindowCollapsed();
+    this.scheduleClosedLife();
+    State.notify();
+  }
+
+  hideIsland() {
+    State.paused = true;
+    void Bridge.setPaused(true);
+    if (State.mode === "hidden") {
+      this.updateClosed();
+      this.animateGeometry(true);
+      this.updateWindowCollapsed();
+      this.scheduleClosedLife();
+      State.notify();
+    } else {
+      this.fsm.forceHidden();
+    }
   }
 
   /** Music started playing: the compact island, without the peek sound (musicReveal). */
@@ -887,7 +920,7 @@ export class Island {
 
   /** The closed island stays on screen (anything but "hidden"). */
   private get closedShows(): boolean {
-    return closedIsland(State.settings.closedIsland) !== "hidden";
+    return !State.paused && closedIsland(State.settings.closedIsland) !== "hidden";
   }
 
   private targetSize(): { w: number; h: number; r: number } {
@@ -1044,13 +1077,15 @@ export class Island {
    */
   private updateClosed() {
     const style = closedIsland(State.settings.closedIsland);
-    const track = Spotify.state.track;
+    const ytTrack = State.ytmusicPlaying ? YTMusic.state.track : null;
+    const spTrack = State.spotifyPlaying ? Spotify.state.track : null;
+    const track = ytTrack ?? spTrack;
     const content: ClosedContent | null = State.mode === "hidden" || this.collapsed
       ? closedContent(style, {
         now: new Date(),
         locale: language(),
         planUsage: State.planUsage,
-        music: State.spotifyPlaying && track ? { title: track.title, artist: track.artist } : null,
+        music: track ? { title: track.title, artist: track.artist } : null,
       })
       : null;
     const key = content ? `${style}|${content.text}|${content.dot ?? ""}|${content.note}` : style;
@@ -1369,7 +1404,7 @@ export class Island {
     this.uploadCanvas.el.classList.toggle("on", uploadActive);
     this.viewsEl.classList.toggle("hidden-by-upload", uploadActive);
 
-    tickMiniBots(dt);
+    tickMiniBots(dt, { x: this.lookX(), y: this.lookY() });
     // A ticker scroll that loses its frames freezes mid-way, rows overlapping.
     const viewAnimating = this.views.get(State.view)?.tick?.(nowMs) === true;
     if (UploadSeq.isActive) this.stepSequence();
@@ -1395,7 +1430,7 @@ export class Island {
         (closedIsland(State.settings.closedIsland) === "mochi" && nowMs < this.closedAwakeUntil)
       : settling ||
         !this.botCx.settled || !this.botCy.settled || !this.botSize.settled ||
-        greetingActive || this.engine.busy || UploadSeq.isActive || viewAnimating || following;
+        greetingActive || this.engine.busy || miniBotsBusy() || UploadSeq.isActive || viewAnimating || following;
 
     if (busy) {
       requestAnimationFrame(this.frame);
@@ -1477,8 +1512,11 @@ export class Island {
     // A new Coucou waits: over an idle or sleeping Mochi, the blue and the arrow
     // badge (whats-new.ts). Anything Mochi has to say comes first.
     this.engine.setUpdateHint(this.updateHintOn() ? UPDATE_BLUE_RGB : null);
+    const inSlate = State.mode === "expanded" && State.view === "prompt";
     // While a plan card is open Mochi wears the plan's colour, like its pill.
-    this.engine.bodyColor = planCardOpen()
+    this.engine.bodyColor = inSlate
+      ? hexToRGB(State.pillColorFor(NOTARIO_PILL_ID))
+      : planCardOpen()
       ? hexToRGB(openPlanColor())
       : this.engine.showsUpdateHint
         ? UPDATE_BLUE_RGB
@@ -1502,26 +1540,38 @@ export class Island {
     // the wardrobe is open (BotCanvasView.showOutfit, macOS).
     // In the wardrobe the hovered outfit swaps in at once, without the drop-in.
     const inWardrobe = State.mode === "expanded" && State.view === "wardrobe";
-    const mainFocused = State.focusId == null || State.focusId === State.mainPillId;
-    const showOutfit = mainFocused || State.mode !== "expanded" || inWardrobe;
-    const outfit = State.wardrobePreview ?? this.seasons.get(parseOutfit(State.settings.mochiOutfit));
-    this.engine.setOutfit(showOutfit ? outfit : "none", !inWardrobe);
-    // Dances while music plays: always in the compact island, expanded only on
-    // the music pill's card (BotCanvasView, macOS). Asked every frame.
+    const outfitTarget = inSlate ? NOTARIO_PILL_ID : State.focusId;
+    const outfit = State.wardrobePreview
+      ?? (inWardrobe
+        ? this.seasons.get(parseOutfit(State.settings.mochiOutfit))
+        : resolvePillOutfit(
+            outfitTarget,
+            State.mainPillId,
+            State.settings.mochiOutfit,
+            State.settings.pillOutfits,
+            this.seasons,
+          ));
+    this.engine.setOutfit(outfit, !inWardrobe);
+    // Only the music Mochi dances (never Antigravity or another focused agent pill).
+    const focusIsMedia = isMediaPill(State.focusTask?.id);
+    const focusIsYandex = State.focusTask?.id === YANDEX_MUSIC_ID;
+    const mainCanDance = !inSlate && (State.mode === "hidden" || focusIsMedia || focusIsYandex);
     this.engine.setDancing(
-      islandDances({
-        music: State.spotifyPlaying,
-        state: State.effectiveState,
-        mode: State.mode,
-        view: State.view,
-        focusId: State.focusTask?.id,
-      }) || yandexIslandDances({
-        music: State.yandexMusicPlaying,
-        state: State.effectiveState,
-        mode: State.mode,
-        view: State.view,
-        focusId: State.focusTask?.id,
-      }),
+      mainCanDance && (
+        (focusIsMedia || State.mode === "hidden") && islandDances({
+          music: State.spotifyPlaying || State.ytmusicPlaying,
+          state: State.effectiveState,
+          mode: State.mode,
+          view: State.view,
+          focusId: State.focusTask?.id,
+        }) || (focusIsYandex || State.mode === "hidden") && yandexIslandDances({
+          music: State.yandexMusicPlaying,
+          state: State.effectiveState,
+          mode: State.mode,
+          view: State.view,
+          focusId: State.focusTask?.id,
+        })
+      ),
     );
 
     this.engine.update(dt);
@@ -1613,12 +1663,22 @@ export class Island {
     this.miniGrid.style.opacity = showGrid ? "1" : "0";
     if (showGrid) {
       const others = State.otherTasks.slice(0, 4);
-      const key = others.map((t) => t.id).join("|");
+      const solo = others.length === 1;
+      this.miniGrid.classList.toggle("solo", solo);
+      const outfitFor = (id: string) =>
+        resolvePillOutfit(id, State.mainPillId, State.settings.mochiOutfit, State.settings.pillOutfits, this.seasons);
+      const key = `${solo ? "1" : "n"}~${others.map((t) => `${t.id}:${outfitFor(t.id)}`).join("|")}`;
       if (this.miniGrid.dataset.key !== key) {
         this.miniGrid.dataset.key = key;
         this.miniGrid.replaceChildren();
         for (const t of others) {
-          this.miniGrid.append(createMiniBot(t, 13));
+          const isDancing =
+            t.id === YTMUSIC_ID
+              ? () => State.ytmusicPlaying
+              : t.id === SPOTIFY_ID
+                ? () => State.spotifyPlaying
+                : undefined;
+          this.miniGrid.append(createMiniBot(t, solo ? 20 : 13, isDancing, outfitFor(t.id), solo));
         }
         pruneMiniBots();
       }

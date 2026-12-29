@@ -41,17 +41,20 @@ mod secrets;
 mod session_window;
 mod settings;
 mod shortcuts;
+mod slate;
 mod sounds;
 mod speech;
 mod spotify;
 mod tray;
 mod update;
+mod vitals;
 mod voice;
 mod yandex_music;
 #[cfg(windows)]
 mod webview_drop;
 mod webview_memory;
 mod whatsapp;
+mod ytmusic;
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,6 +158,7 @@ fn save_settings(app: AppHandle, shared: State<Shared>, settings: Settings) {
     spotify::sync(&app, &settings.active_integrations);
     whatsapp::sync(&settings.active_integrations);
     yandex_music::sync(&app, &settings.active_integrations);
+    ytmusic::sync(&app, &settings.active_integrations);
     if shortcuts_changed {
         shortcuts::apply(&app, &settings.shortcuts);
     }
@@ -228,7 +232,13 @@ fn focus_window(app: AppHandle, focused: bool) {
 fn grab_keyboard(app: AppHandle) {
     let Some(win) = island::window(&app) else { return };
     platform::grab_keyboard(&win);
+    #[cfg(not(target_os = "windows"))]
     let _ = win.set_focus();
+}
+
+#[tauri::command]
+fn set_island_keys(app: AppHandle, media: bool) {
+    shortcuts::set_island_keys(&app, media);
 }
 
 #[tauri::command]
@@ -1129,6 +1139,7 @@ pub fn run() {
             set_island_rect,
             focus_window,
             grab_keyboard,
+            set_island_keys,
             reposition,
             fit_zoom,
             hub_shown,
@@ -1261,6 +1272,10 @@ pub fn run() {
             yandex_music::yandex_music_control,
             yandex_music::yandex_music_open,
             yandex_music::yandex_music_installed,
+            ytmusic::ytmusic_refresh,
+            ytmusic::ytmusic_control,
+            ytmusic::ytmusic_open,
+            ytmusic::ytmusic_installed,
             flow::flow_status,
             flow::flow_set_prefs,
             flow::flow_history,
@@ -1305,6 +1320,13 @@ pub fn run() {
             update::update_dismiss,
             update::update_install,
             update::update_open_page,
+            slate::slate_health,
+            slate::slate_targets,
+            slate::slate_inspect_clipboard,
+            slate::slate_ingest,
+            slate::slate_pending_clarifications,
+            slate::slate_answer,
+            vitals::vitals_snapshot,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1349,10 +1371,12 @@ pub fn run() {
             clips::start(handle.clone());
             integrations::start(handle.clone());
             mail::start(handle.clone());
+            slate::spawn_events(handle.clone());
             spotify::sync(&handle, &loaded.active_integrations);
             // WhatsApp (experimental): nothing runs unless it is turned on and its pill is active.
             whatsapp::start(&handle, &loaded.active_integrations);
             yandex_music::sync(&handle, &loaded.active_integrations);
+            ytmusic::sync(&handle, &loaded.active_integrations);
             shortcuts::apply(&handle, &loaded.shortcuts);
             // New versions: nothing goes to GitHub until the user agrees (update.rs).
             update::start(handle.clone());

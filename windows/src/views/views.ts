@@ -8,7 +8,8 @@ import { Ticker } from "./ticker";
 import { State, type AgentTask } from "../core/state";
 import { washRGBA, type IslandViewName, type Wash } from "../core/layout";
 import { createMiniBot, pruneMiniBots } from "../mochi/minibots";
-import { buildPrompt } from "./chat";
+import { buildSlate } from "./slate";
+import { buildVitals } from "./vitals";
 import { buildChoose, buildUpload, buildUploading } from "./upload";
 import { renderIntegrationCard, type IntegrationCardHooks } from "./integrations";
 import { highlightRow, listRows, openRow } from "./github";
@@ -24,15 +25,15 @@ import { buildWardrobe } from "./wardrobe";
 import { buildUpdate } from "./update";
 import { buildWhatsNew } from "./whatsnew";
 import { buildLaunch } from "./launch";
-import { buildSpotifyCard, buildSpotifyPill, type SpotifyPillHost } from "./spotify";
-import { SPOTIFY_ID } from "../core/spotify";
+import { buildSpotifyCard, buildSpotifyPill, buildSoloMediaCard, type SpotifyPillHost } from "./spotify";
+import { SPOTIFY_ID, YTMUSIC_ID, isMediaPill, playerForPill } from "../core/spotify";
 import { buildWhatsAppCard } from "./whatsapp";
 import { WHATSAPP_ID } from "../core/whatsapp";
 import { MAIL_ID } from "../core/mail";
 import { buildMailCard } from "./mail";
 import { buildYandexMusicCard, buildYandexMusicPill, type YandexMusicPillHost } from "./yandex-music";
 import { YANDEX_MUSIC_ID } from "../core/yandex-music";
-import type { Outfit, OutfitSelection } from "../mochi/wardrobe";
+import { SeasonCache, resolvePillOutfit, type Outfit, type OutfitSelection } from "../mochi/wardrobe";
 import { language, t, tl, type Msg } from "../i18n/i18n";
 import type { ViewCommand } from "../island/shortcuts";
 
@@ -68,6 +69,8 @@ export interface ViewActions {
   holdOpen(on: boolean): void;
   /** A Claude Code session was started from the launch card: Mochi is pleased, the island folds. */
   launched(): void;
+  /** Opens the island on the Notario/SLATE view when a clarification arrives. */
+  alertSlate(): void;
 }
 
 export interface ViewHost {
@@ -123,16 +126,20 @@ function stack(padLeft: number, padRight: number, ...children: Node[]): HTMLElem
 
 export function buildHeader(actions: ViewActions): ViewHost {
   const tabHome = h("button", { class: "tab", title: tl("Overview"), onclick: () => go("overview") }, svg(ICONS.house, 17));
-  const tabChat = h("button", { class: "tab", title: tl("Ask"), onclick: () => go("prompt") }, svg(ICONS.bubbleRound, 19));
-  const tabDrop = h("button", { class: "tab", title: tl("Drop"), onclick: () => go("upload") }, svg(ICONS.plus, 16));
-  // A new Claude Code session, in a project, from here (Mac: the terminal tab).
-  const tabLaunch = h(
+  const tabChat = h("button", { class: "tab", title: "Notario · SLATE", onclick: () => go("prompt") }, svg(ICONS.bubbleRound, 19));
+  const tabVitals = h(
     "button",
-    { class: "tab", title: tl("New Claude Code session"), onclick: () => go("launch") },
-    svg(ICONS.terminal, 17, { stroke: 1.7 }),
+    { class: "tab", title: "Vitals", onclick: () => go("vitals") },
+    svg(ICONS.gauge, 17, { stroke: 1.7 }),
   );
 
-  const gearBtn = h("button", { title: tl("Settings"), onclick: () => go("settings") }, svg(ICONS.gearLine, 18, { stroke: 1.6 }));
+  const gearBtn = h("button", {
+    title: tl("Settings"),
+    onclick: () => {
+      actions.blip();
+      actions.openSettingsWindow();
+    },
+  }, svg(ICONS.gearLine, 18, { stroke: 1.6 }));
   const soundBtn = h("button", { title: tl("Mute"), onclick: () => actions.toggleSound() }, svg(ICONS.speakerLine, 18, { stroke: 1.6 }));
   // Folds back to the compact island now, without waiting for the timer (the
   // Mac's ✕). A card waiting for an answer keeps the island open: no ✕ then.
@@ -151,7 +158,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
   const el = h(
     "div",
     { id: "header" },
-    h("div", { class: "tabs" }, tabHome, tabChat, tabDrop, tabLaunch),
+    h("div", { class: "tabs" }, tabHome, tabChat, tabVitals),
     h("div", { class: "header-actions" }, planPills, gearBtn, soundBtn, closeBtn),
   );
   const headerActions = el.lastElementChild as HTMLElement;
@@ -162,8 +169,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
       const v = State.view;
       tabHome.classList.toggle("on", v === "overview" || v === "empty");
       tabChat.classList.toggle("on", v === "prompt");
-      tabDrop.classList.toggle("on", v === "upload");
-      tabLaunch.classList.toggle("on", v === "launch");
+      tabVitals.classList.toggle("on", v === "vitals");
       gearBtn.classList.toggle("on", v === "settings");
       clear(gearBtn);
       gearBtn.append(v === "settings" ? svg(ICONS.gearFill, 18) : svg(ICONS.gearLine, 18, { stroke: 1.6 }));
@@ -223,8 +229,9 @@ function buildOverview(actions: ViewActions): ViewHost {
   let planTimer: number | null = null;
   // Spotify's card and pill are kept and updated in place: the progress bar
   // runs on, and a slider being dragged must not be rebuilt under the pointer.
-  const spotifyCard = buildSpotifyCard();
-  let spotifyPill: SpotifyPillHost | null = null;
+  const spotifyCard = buildSpotifyCard("spotify");
+  const ytmusicCard = buildSpotifyCard("ytmusic");
+  const mediaPills: SpotifyPillHost[] = [];
   // WhatsApp's card too: its reply field keeps the draft and the keyboard while messages arrive.
   // Mail's card too (classic Outlook): the search field keeps its text and the keyboard.
   const mailCard = buildMailCard({ keyboard: (on) => actions.keyboard(on) });
@@ -241,10 +248,11 @@ function buildOverview(actions: ViewActions): ViewHost {
     h("div", { class: "right" }, right),
   );
 
+  const seasons = new SeasonCache();
   let pillIds = "";
   let detailOpen = false;
   let lastFocus: string | null = null;
-  let mode: "ticker" | "card" | "plan" | "diff" | "spotify" | "whatsapp" | "mail" | "yandex" | null = null;
+  let mode: "ticker" | "card" | "plan" | "diff" | "spotify" | "ytmusic" | "whatsapp" | "mail" | "yandex" | null = null;
   let cardKey = "";
   /** The list row highlighted at the last sync, to scroll only when it moves. */
   let shownSelection: number | null = null;
@@ -401,6 +409,14 @@ function buildOverview(actions: ViewActions): ViewHost {
           cardKey = "";
         }
         spotifyCard.sync();
+      } else if (task && task.id === YTMUSIC_ID) {
+        if (mode !== "ytmusic") {
+          clear(leftBody);
+          leftBody.append(ytmusicCard.el);
+          mode = "ytmusic";
+          cardKey = "";
+        }
+        ytmusicCard.sync();
       } else if (task && task.id === MAIL_ID) {
         if (mode !== "mail") {
           clear(leftBody);
@@ -451,26 +467,41 @@ function buildOverview(actions: ViewActions): ViewHost {
       shownSelection = State.cardSelection;
 
       const others = State.otherTasks.slice(0, 4);
-      const pillKey = others.map((t) => `${t.id}:${t.color}:${t.pillBadge ?? ""}`).join("|");
+      const solo = others.length === 1;
+      el.classList.toggle("two-pills", solo);
+      pills.classList.toggle("solo", solo);
+      const pillOutfit = (id: string) =>
+        resolvePillOutfit(id, State.mainPillId, State.settings.mochiOutfit, State.settings.pillOutfits, seasons);
+      const pillKey = others
+        .map((t) => `${t.id}:${t.color}:${t.pillBadge ?? ""}:${pillOutfit(t.id)}:${solo ? "1" : "n"}`)
+        .join("|");
       if (pillKey !== pillIds) {
         pillIds = pillKey;
         clear(pills);
-        spotifyPill = null;
+        mediaPills.length = 0;
         yandexMusicPill = null;
         for (const t of others) {
-          if (t.id === SPOTIFY_ID) {
-            spotifyPill = buildSpotifyPill(t, () => actions.setFocus(t.id));
-            pills.append(spotifyPill.el);
+          const outfit = pillOutfit(t.id);
+          if (solo && isMediaPill(t.id)) {
+            const p = buildSoloMediaCard(t, () => actions.setFocus(t.id), playerForPill(t.id) ?? "spotify", outfit);
+            mediaPills.push(p);
+            pills.append(p.el);
+          } else if (isMediaPill(t.id)) {
+            const p = buildSpotifyPill(t, () => actions.setFocus(t.id), playerForPill(t.id) ?? "spotify", outfit);
+            mediaPills.push(p);
+            pills.append(p.el);
           } else if (t.id === YANDEX_MUSIC_ID) {
             yandexMusicPill = buildYandexMusicPill(t, () => actions.setFocus(t.id));
             pills.append(yandexMusicPill.el);
           } else {
-            pills.append(buildPill(t, actions));
+            const pill = buildPill(t, actions, outfit, solo);
+            if (solo) pill.classList.add("solo-agent");
+            pills.append(pill);
           }
         }
         pruneMiniBots();
       }
-      spotifyPill?.sync();
+      for (const p of mediaPills) p.sync();
       yandexMusicPill?.sync();
     },
   };
@@ -490,9 +521,9 @@ export function hasSessionTicker(task: AgentTask): boolean {
   return isSession && (task.state !== "idle" || task.steps.length > 0);
 }
 
-function buildPill(task: AgentTask, actions: ViewActions): HTMLElement {
+function buildPill(task: AgentTask, actions: ViewActions, outfit: Outfit = "none", solo = false): HTMLElement {
   const label = task.id === "integration_claude" ? pillDefinition(task.id)!.name : task.name;
-  const canvas = createMiniBot(task, 24);
+  const canvas = createMiniBot(task, solo ? 36 : 24, undefined, outfit, solo);
   const pill = h(
     "div",
     { class: "pill", onclick: () => actions.setFocus(task.id) },
@@ -878,7 +909,7 @@ function buildPlaceholder(title: Msg, sub: string): ViewHost {
 
 export function buildViews(
   actions: ViewActions,
-  onChatHeightChange: () => void,
+  _onChatHeightChange: () => void,
 ): Map<IslandViewName, ViewHost> {
   const map = new Map<IslandViewName, ViewHost>();
   map.set("overview", buildOverview(actions));
@@ -890,7 +921,8 @@ export function buildViews(
   map.set("confused", buildConfused());
   map.set("note", buildNote());
   map.set("settings", buildSettings(actions));
-  map.set("prompt", buildPrompt(onChatHeightChange));
+  map.set("prompt", buildSlate(actions));
+  map.set("vitals", buildVitals());
   map.set("upload", buildUpload());
   map.set("uploading", buildUploading());
   map.set("choose", buildChoose(actions));

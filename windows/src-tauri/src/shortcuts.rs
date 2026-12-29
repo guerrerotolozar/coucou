@@ -58,7 +58,7 @@ const fn action(id: &'static str, keys: &'static str, on: bool, ported: bool) ->
 
 /// Same order as `ShortcutAction.allCases`.
 pub const ACTIONS: &[ActionDef] = &[
-    action("toggleIsland", "Ctrl+Alt+N", false, true),
+    action("toggleIsland", "Ctrl+Alt+N", true, true),
     action("openChat", "Ctrl+Alt+Space", true, true),
     action("goToAlert", "Ctrl+Alt+A", true, true),
     action("jumpToTerminal", "Ctrl+Alt+T", true, true),
@@ -69,6 +69,9 @@ pub const ACTIONS: &[ActionDef] = &[
     action("muteToggle", "Ctrl+Alt+S", true, true),
     action("desktopToggle", "Ctrl+Alt+D", true, true),
     action("wardrobeToggle", "Ctrl+Alt+G", true, true),
+    action("hideIsland", "Ctrl+Alt+Up", true, true),
+    action("showIsland", "Ctrl+Alt+Down", true, true),
+    action("openSettings", "Ctrl+Alt+C", true, true),
 ];
 
 pub fn find(id: &str) -> Option<&'static ActionDef> {
@@ -92,6 +95,9 @@ pub fn description(id: &str) -> &'static str {
         "muteToggle" => n_("Mute or unmute Mochi"),
         "desktopToggle" => n_("Send Mochi to the desktop"),
         "wardrobeToggle" => n_("Open the wardrobe"),
+        "hideIsland" => n_("Hide the island"),
+        "showIsland" => n_("Show the island"),
+        "openSettings" => n_("Open Coucou settings"),
         _ => "Coucou",
     }
 }
@@ -326,6 +332,39 @@ pub fn dispatch<R: Runtime>(app: &AppHandle<R>, action: &str) {
         let _ = app.emit_to(WINDOW_LABEL, "open-wardrobe", ());
     } else {
         let _ = app.emit_to(WINDOW_LABEL, "shortcut", action.to_string());
+    }
+}
+
+/// Registers or unregisters bare Space / Left / Right dynamically while the expanded
+/// island can control active music playback (YTM Hybrid / Spotify).
+pub fn set_island_keys<R: Runtime>(app: &AppHandle<R>, media: bool) {
+    let Some(gs) = app.try_state::<GlobalShortcut<R>>() else { return };
+    let Some(registry) = app.try_state::<Registry>() else { return };
+    let mut by_id = registry.by_id.lock().unwrap();
+    let desired: [(Code, Option<&'static str>); 3] = [
+        (Code::Space, if media { Some("mediaPlayPause") } else { None }),
+        (Code::ArrowRight, if media { Some("mediaRight") } else { None }),
+        (Code::ArrowLeft, if media { Some("mediaLeft") } else { None }),
+    ];
+    for (code, want_action) in desired {
+        let sc = Shortcut::new(None, code);
+        let id = sc.id();
+        match want_action {
+            Some(action) => {
+                if let Some(prev) = by_id.get_mut(&id) {
+                    *prev = action;
+                    continue;
+                }
+                if gs.register(sc).is_ok() {
+                    by_id.insert(id, action);
+                }
+            }
+            None => {
+                if by_id.remove(&id).is_some() {
+                    let _ = gs.unregister(sc);
+                }
+            }
+        }
     }
 }
 
@@ -688,9 +727,10 @@ mod wayland {
 mod tests {
     use super::*;
 
-    const MAC_IDS: [&str; 10] = [
+    const MAC_IDS: [&str; 13] = [
         "toggleIsland", "openChat", "goToAlert", "jumpToTerminal", "attachFrontWindow",
         "nextPill", "prevPill", "muteToggle", "desktopToggle", "wardrobeToggle",
+        "hideIsland", "showIsland", "openSettings",
     ];
 
     fn never(_: &Shortcut) -> Option<String> {
@@ -727,7 +767,7 @@ mod tests {
     #[test]
     fn only_the_island_toggle_is_off_by_default() {
         for def in ACTIONS {
-            assert_eq!(def.enabled_by_default, def.id != "toggleIsland", "{}", def.id);
+            assert!(def.enabled_by_default, "{}", def.id);
         }
     }
 
@@ -740,7 +780,7 @@ mod tests {
             match outcome {
                 Ok(_) => assert!(def.ported && def.enabled_by_default, "{}", def.id),
                 Err(s) if reserved => assert_eq!(s.status, Status::NotPorted),
-                Err(s) => assert_eq!((def.id, s.status), ("toggleIsland", Status::Off)),
+                Err(s) => panic!("unexpected error for {}: {:?}", def.id, s.status),
             }
         }
     }
@@ -828,7 +868,7 @@ mod tests {
         let alert = effective(find("goToAlert").unwrap(), &stored);
         assert_eq!(alert, Binding { keys: "Ctrl+Alt+A".into(), enabled: true });
         let toggle = effective(find("toggleIsland").unwrap(), &stored);
-        assert!(!toggle.enabled);
+        assert!(toggle.enabled);
         let plan = plan(&stored, never);
         let mute = plan.iter().find(|(d, _)| d.id == "muteToggle").unwrap();
         assert_eq!(mute.1.as_ref().unwrap_err().status, Status::Off);

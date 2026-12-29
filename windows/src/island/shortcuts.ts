@@ -12,14 +12,45 @@ import type { BotEmoteName, IslandViewName } from "../core/layout";
 import { cyclePill, islandKeyAction, navigate, pillByNumber, type IslandKeyAction } from "../core/shortcuts";
 import { Sound } from "../core/sound";
 import { State } from "../core/state";
+import { Spotify, YTMusic, mediaStore, playerForPill, spotifyPosition, type MediaPlayerId } from "../core/spotify";
 
 const CLAUDE_DESKTOP_ID = "agent_claude-desktop";
+const DOUBLE_TAP_MS = 450;
+const RESTART_THRESHOLD_S = 5;
+let lastMediaRightAt = 0;
+let lastMediaLeftAt = 0;
+
+function activeMediaPlayer(): MediaPlayerId | null {
+  const focused = playerForPill(State.focusTask?.id);
+  if (focused) return focused;
+  if (YTMusic.state.playing || YTMusic.state.track) return "ytmusic";
+  if (Spotify.state.playing || Spotify.state.track) return "spotify";
+  return null;
+}
+
+function togglePlay(player: MediaPlayerId) {
+  const store = mediaStore(player);
+  const now = Date.now();
+  const pos = spotifyPosition(store.state, now);
+  store.state = {
+    ...store.state,
+    playing: !store.state.playing,
+    position: pos,
+    positionAt: now,
+  };
+  State.notify();
+  void Bridge.spotifyControl("playPause", undefined, player);
+}
 
 /** What the shortcuts need from the island. */
 export interface ShortcutHost {
   alert(view: IslandViewName): void;
   setView(view: IslandViewName): void;
   collapse(): void;
+  foldToClosed(): void;
+  showClosed(): void;
+  hideIsland(): void;
+  reveal(): void;
   emote(name: BotEmoteName): void;
   setPinned(on: boolean): void;
   /** Gives the island the keyboard, so the in-island keys work (Mac: makeKey). */
@@ -50,19 +81,88 @@ function focusPill(host: ShortcutHost, id: string | null, open: boolean) {
 export function runGlobalShortcut(host: ShortcutHost, action: string, resume: () => void) {
   switch (action) {
     case "toggleIsland":
-      if (State.mode === "expanded") {
+      if (State.mode === "expanded" && State.view === "prompt") {
         host.collapse();
       } else {
         resume();
-        // A waiting card is what the island opens on (State.defaultView).
-        host.alert(State.defaultView());
+        host.alert("prompt");
         host.grabKeyboard();
       }
       break;
 
+    case "mediaPlayPause": {
+      if (State.mode === "expanded" && State.view === "overview") {
+        const player = activeMediaPlayer();
+        if (player) togglePlay(player);
+      }
+      break;
+    }
+
+    case "mediaRight": {
+      if (State.mode === "expanded" && State.view === "overview") {
+        const player = activeMediaPlayer();
+        if (player) {
+          const now = Date.now();
+          if (now - lastMediaRightAt <= DOUBLE_TAP_MS) {
+            lastMediaRightAt = 0;
+            void Bridge.spotifyControl("next", undefined, player);
+          } else {
+            lastMediaRightAt = now;
+          }
+        }
+      }
+      break;
+    }
+
+    case "mediaLeft": {
+      if (State.mode === "expanded" && State.view === "overview") {
+        const player = activeMediaPlayer();
+        if (player) {
+          const now = Date.now();
+          if (now - lastMediaLeftAt <= DOUBLE_TAP_MS) {
+            lastMediaLeftAt = 0;
+            const store = mediaStore(player);
+            if (spotifyPosition(store.state, now) > RESTART_THRESHOLD_S) {
+              store.state = { ...store.state, position: 0, positionAt: now };
+            }
+            void Bridge.spotifyControl("previous", undefined, player);
+          } else {
+            lastMediaLeftAt = now;
+          }
+        }
+      }
+      break;
+    }
+
     case "openChat":
       resume();
       host.alert("prompt");
+      host.grabKeyboard();
+      break;
+
+    case "hideIsland":
+      if (State.mode === "expanded") {
+        host.collapse();
+      } else if (State.mode === "compact") {
+        host.foldToClosed();
+      } else if (State.mode === "hidden" && !State.paused) {
+        host.hideIsland();
+      }
+      break;
+
+    case "showIsland":
+      if (State.paused) {
+        resume();
+        host.showClosed();
+      } else if (State.mode === "hidden") {
+        host.reveal();
+      } else if (State.mode === "compact") {
+        host.alert("overview");
+      }
+      break;
+
+    case "openSettings":
+      void Bridge.openSettingsWindow();
       break;
 
     case "goToAlert": {
@@ -202,6 +302,49 @@ export function registerShortcutHandlers(host: ShortcutHost, resume: () => void)
     "keydown",
     (e: KeyboardEvent) => {
       if (State.mode !== "expanded") return;
+      if (
+        State.view === "overview" &&
+        !inTextField(e.target) &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        const player = activeMediaPlayer();
+        if (player && e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          togglePlay(player);
+          return;
+        }
+        if (player && e.code === "ArrowRight") {
+          e.preventDefault();
+          e.stopPropagation();
+          const now = Date.now();
+          if (now - lastMediaRightAt <= DOUBLE_TAP_MS) {
+            lastMediaRightAt = 0;
+            void Bridge.spotifyControl("next", undefined, player);
+          } else {
+            lastMediaRightAt = now;
+          }
+          return;
+        }
+        if (player && e.code === "ArrowLeft") {
+          e.preventDefault();
+          e.stopPropagation();
+          const now = Date.now();
+          if (now - lastMediaLeftAt <= DOUBLE_TAP_MS) {
+            lastMediaLeftAt = 0;
+            const store = mediaStore(player);
+            if (spotifyPosition(store.state, now) > RESTART_THRESHOLD_S) {
+              store.state = { ...store.state, position: 0, positionAt: now };
+            }
+            void Bridge.spotifyControl("previous", undefined, player);
+          } else {
+            lastMediaLeftAt = now;
+          }
+          return;
+        }
+      }
       const action = islandKeyAction(e, { view: State.view, inTextField: inTextField(e.target) });
       if (!action) return;
       e.preventDefault();

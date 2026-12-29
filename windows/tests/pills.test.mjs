@@ -50,7 +50,7 @@ test("the catalog holds the Mac's pills with the Claude Code label for Windows a
     ["integration_yandex_music", "Yandex Music", "#FFEE00", "service", "Integration"],
   ];
   assert.deepEqual(
-    PILL_CATALOG.filter((p) => !["integration_gitlab", "integration_gitea"].includes(p.id))
+    PILL_CATALOG.filter((p) => !["integration_gitlab", "integration_gitea", "integration_ytmusic", "integration_notario"].includes(p.id))
       .map((p) => [p.id, p.name, p.color, p.category, p.subtitle]),
     mac,
   );
@@ -117,10 +117,15 @@ test("this build leaves out what only macOS has", () => {
   // Spotify: MPRIS on Linux, the system media controls on Windows.
   assert.ok(linux.includes("integration_spotify"));
   assert.ok(windows.includes("integration_spotify"));
-  // Yandex Music: the Windows media controls only; it has no Linux client.
+  // Yandex Music and YTM Hybrid: Windows media controls only.
   assert.ok(windows.includes("integration_yandex_music"));
   assert.ok(!linux.includes("integration_yandex_music"));
-  assert.deepEqual(linux, windows.filter((id) => id !== "integration_mail" && id !== "integration_yandex_music"));
+  assert.ok(windows.includes("integration_ytmusic"));
+  assert.ok(!linux.includes("integration_ytmusic"));
+  assert.deepEqual(
+    linux,
+    windows.filter((id) => id !== "integration_mail" && id !== "integration_yandex_music" && id !== "integration_ytmusic"),
+  );
 });
 
 test("Yandex Music: a Windows-only service with nothing to set up", () => {

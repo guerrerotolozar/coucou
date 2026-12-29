@@ -29,6 +29,9 @@ export const SHORTCUT_TEXT = {
   muteToggle: N_("Mute or unmute Mochi"),
   desktopToggle: N_("Send Mochi to the desktop"),
   wardrobeToggle: N_("Open the wardrobe"),
+  hideIsland: N_("Hide the island"),
+  showIsland: N_("Show the island"),
+  openSettings: N_("Open Coucou settings"),
   island: {
     nextPrev: N_("Next or previous pill"),
     byNumber: N_("Go to pill 1 to 9"),
@@ -56,7 +59,10 @@ export type ShortcutId =
   | "prevPill"
   | "muteToggle"
   | "desktopToggle"
-  | "wardrobeToggle";
+  | "wardrobeToggle"
+  | "hideIsland"
+  | "showIsland"
+  | "openSettings";
 
 export interface ShortcutDef {
   id: ShortcutId;
@@ -71,7 +77,7 @@ const def = (id: ShortcutId, defaultKeys: string, enabledByDefault: boolean, por
 
 /** Same order and defaults as ACTIONS in src-tauri/src/shortcuts.rs. */
 export const SHORTCUTS: readonly ShortcutDef[] = [
-  def("toggleIsland", "Ctrl+Alt+N", false, true),
+  def("toggleIsland", "Ctrl+Alt+N", true, true),
   def("openChat", "Ctrl+Alt+Space", true, true),
   def("goToAlert", "Ctrl+Alt+A", true, true),
   def("jumpToTerminal", "Ctrl+Alt+T", true, true),
@@ -81,6 +87,9 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   def("muteToggle", "Ctrl+Alt+S", true, true),
   def("desktopToggle", "Ctrl+Alt+D", true, true),
   def("wardrobeToggle", "Ctrl+Alt+G", true, true),
+  def("hideIsland", "Ctrl+Alt+Up", true, true),
+  def("showIsland", "Ctrl+Alt+Down", true, true),
+  def("openSettings", "Ctrl+Alt+C", true, true),
 ];
 
 export interface Binding {

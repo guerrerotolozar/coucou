@@ -213,6 +213,65 @@ export interface PhoneAnswersStatus {
   enabled: boolean;
 }
 
+export interface SlateConversation {
+  id: string;
+  title: string;
+  project_name: string | null;
+  step_count?: number;
+}
+
+export interface SlateProject {
+  project_id: string;
+  name: string;
+  workspace_path?: string;
+  conversations: SlateConversation[];
+}
+
+export interface SlateTargets {
+  projects: SlateProject[];
+  orphans: SlateConversation[];
+}
+
+export type SlateClipboardCapture =
+  | { kind: "empty" }
+  | { kind: "text"; text: string; hash: string }
+  | { kind: "image"; data_url: string; hash: string };
+
+export interface SlateNote {
+  id: string;
+  conversation_id?: string | null;
+  ai_status?: string;
+  ai_short_title?: string | null;
+  ai_questions?: string[];
+  ai_agent_note?: string | null;
+  ai_final_prompt?: string | null;
+  raw_content?: string | null;
+}
+
+export interface LocalVitals {
+  cpu_pct: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_pct: number;
+}
+
+export interface RemoteVitals {
+  online: boolean;
+  cpu_pct: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  gpu_pct: number;
+  gpu_temp_c: number | null;
+  vram_used_gb: number;
+  vram_total_gb: number;
+  ollama_model: string | null;
+}
+
+export interface VitalsSnapshot {
+  local: LocalVitals;
+  remote: RemoteVitals;
+}
+
 export interface PhoneMemoryStatus {
   enabled: boolean;
 }
@@ -240,6 +299,35 @@ export const Bridge = {
   focusWindow: (focused: boolean) => call<void>("focus_window", { focused }),
   /** A keyboard shortcut opened the island: it keeps the keyboard until it folds. */
   grabKeyboard: () => call<void>("grab_keyboard"),
+  /** Captures bare Space / Left / Right while the expanded island can control active music playback. */
+  setIslandKeys: (media: boolean) => call<void>("set_island_keys", { media }),
+
+  // ── SLATE v2 local inbox (src-tauri/src/slate.rs) ─────────────────────────
+  slateHealth: () => callOrThrow<{ ok: boolean; ollama_url?: string; ollama_model?: string }>("slate_health"),
+  slateTargets: () => callOrThrow<SlateTargets>("slate_targets"),
+  slateInspectClipboard: () => call<SlateClipboardCapture>("slate_inspect_clipboard"),
+  slateIngest: (payload: {
+    content?: string | null;
+    imageBase64?: string | null;
+    conversationId?: string | null;
+    clipHash?: string | null;
+  }) =>
+    callOrThrow<{ note?: { id?: string; status?: string } }>("slate_ingest", {
+      content: payload.content ?? null,
+      imageBase64: payload.imageBase64 ?? null,
+      conversationId: payload.conversationId ?? null,
+      clipHash: payload.clipHash ?? null,
+    }),
+  slatePendingClarifications: () => callOrThrow<{ notes: SlateNote[] }>("slate_pending_clarifications"),
+  slateAnswer: (noteId: string, payload: { answers?: string[]; content?: string }) =>
+    callOrThrow<{ note?: SlateNote }>("slate_answer", {
+      noteId,
+      answers: payload.answers ?? null,
+      content: payload.content ?? null,
+    }),
+
+  // ── Dual system load monitor (local PC + server/torre) ────────────────────
+  vitalsSnapshot: () => call<VitalsSnapshot>("vitals_snapshot"),
 
   reposition: () => call<void>("reposition"),
   fitZoom: (dpr: number) => call<boolean>("fit_zoom", { dpr }),
@@ -495,16 +583,20 @@ export const Bridge = {
   /** Asleep, the cursor poll stops. */
   desktopSetAsleep: (asleep: boolean) => call<void>("desktop_mochi_set_asleep", { asleep }),
 
-  // ── Spotify (src-tauri/src/spotify.rs) ────────────────────────────────────
+  // ── Spotify / YTM Hybrid (src-tauri/src/spotify.rs, ytmusic.rs) ────────────
   /** Reads the player again (the card came on screen) and reports it. */
-  spotifyRefresh: () => call<SpotifyState | null>("spotify_refresh"),
-  /** True when Spotify took it. `value`: seconds for seek, 0/1 for shuffle and repeat, 0…100 for volume. */
-  spotifyControl: (action: SpotifyAction, value?: number) =>
-    call<boolean>("spotify_control", { action, value: value ?? null }),
-  /** Brings Spotify forward or starts it; without it, its download page. */
-  spotifyOpen: () => call<boolean>("spotify_open"),
-  /** Whether there is a Spotify to launch (Settings). */
-  spotifyInstalled: () => call<boolean>("spotify_installed"),
+  spotifyRefresh: (player?: "spotify" | "ytmusic") =>
+    call<SpotifyState | null>(player === "ytmusic" ? "ytmusic_refresh" : "spotify_refresh"),
+  /** True when the player took it. `value`: seconds for seek, 0/1 for shuffle and repeat, 0…100 for volume. */
+  spotifyControl: (action: SpotifyAction, value?: number, player?: "spotify" | "ytmusic") =>
+    call<boolean>(player === "ytmusic" ? "ytmusic_control" : "spotify_control", { action, value: value ?? null }),
+  /** Brings the player forward or opens it. */
+  spotifyOpen: (player?: "spotify" | "ytmusic") =>
+    call<boolean>(player === "ytmusic" ? "ytmusic_open" : "spotify_open"),
+  /** Whether there is a player to launch (Settings). */
+  spotifyInstalled: (player?: "spotify" | "ytmusic") =>
+    call<boolean>(player === "ytmusic" ? "ytmusic_installed" : "spotify_installed"),
+  ytmusicInstalled: () => call<boolean>("ytmusic_installed"),
 
   // ── WhatsApp (src-tauri/src/whatsapp) ─────────────────────────────────────
   /** The island's copy, asked once at start (then the "whatsapp" event). Island only. */
