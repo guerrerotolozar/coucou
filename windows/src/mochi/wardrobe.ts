@@ -159,3 +159,49 @@ export class SeasonCache {
     return this.value;
   }
 }
+
+/** Explicit per-pill outfit override, or `null` when that pill has none set. */
+export function explicitPillOutfit(
+  pillId: string,
+  pillOutfits: Readonly<Record<string, string>> | undefined,
+  seasons: SeasonCache,
+  date = new Date(),
+): Outfit | null {
+  const raw = pillOutfits?.[pillId];
+  if (typeof raw !== "string" || !raw) return null;
+  return seasons.get(parseOutfit(raw), date);
+}
+
+/**
+ * Resolves the outfit for a Mochi wearing `pillId`:
+ * - explicit override in `pillOutfits[pillId]` wins
+ * - otherwise main Mochi (`null` or `mainPillId`) follows `mochiOutfit`
+ * - any other pill defaults to `"none"`.
+ */
+export function resolvePillOutfit(
+  pillId: string | null | undefined,
+  mainPillId: string,
+  mochiOutfit: string,
+  pillOutfits: Readonly<Record<string, string>> | undefined,
+  seasons: SeasonCache,
+  date = new Date(),
+): Outfit {
+  if (pillId) {
+    const override = explicitPillOutfit(pillId, pillOutfits, seasons, date);
+    if (override != null) return override;
+  }
+  if (!pillId || pillId === mainPillId) {
+    return seasons.get(parseOutfit(mochiOutfit), date);
+  }
+  return "none";
+}
+
+/** Swaps outfits without the drop-in animation while Mochi is mid-dance. */
+export function outfitChange(
+  current: Outfit,
+  want: Outfit,
+  dancingLevel: number,
+): { outfit: Outfit; animated: boolean } {
+  if (current === want) return { outfit: want, animated: false };
+  return { outfit: want, animated: dancingLevel <= 0.05 };
+}

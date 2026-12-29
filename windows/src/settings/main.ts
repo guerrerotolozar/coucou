@@ -4,6 +4,7 @@
 // island's settings are drawn here, one Notch page at a time.
 
 import "./settings.css";
+import "../personal.css";
 import { Bridge, onEvent, type HookPreview, type HookStatus, type ShortcutsReport, type SubscriptionStatus } from "../core/bridge";
 import { CUSTOM_SERVER_KEY, providerDef, urlExposure } from "../core/providers";
 import {
@@ -16,8 +17,9 @@ import type { UpdateStatus } from "../core/update";
 import { SOUND_NAMES } from "../core/sound";
 import {
   MAX_DECLARED, PILL_CATEGORIES, availablePills, chooseMainPill, isComingSoon, mainPillChoices,
-  sanitizeDeclared, toggleDeclared, type PillDefinition,
+  pillDefinition, sanitizeDeclared, toggleDeclared, type PillDefinition,
 } from "../core/pills";
+import { pillColor } from "../core/pill-colors";
 import { h, clear } from "../views/dom";
 import { drawWardrobeIcon } from "../mochi/skin-outfits";
 import { loadUserSkins } from "../mochi/skin-loader";
@@ -902,8 +904,10 @@ const INTEGRATIONS: IntegrationDef[] = [
     fields: [{ key: "notion-api-key", label: N_("Integration token"), placeholder: "ntn_…", secret: true }] },
   { id: "integration_calcom", name: "Cal.com", color: "#C9956A",
     fields: [{ key: "calcom-api-key", label: N_("API key"), placeholder: "cal_…", secret: true }] },
-  // Nothing to enter: Spotify is read from the OS (src-tauri/src/spotify.rs).
+  // Nothing to enter: Spotify and YTM Hybrid are read from the OS.
   { id: "integration_spotify", name: "Spotify", color: "#1DB954", fields: [] },
+  { id: "integration_ytmusic", name: "YouTube Music", color: "#FF0033", fields: [] },
+  { id: "integration_notario", name: "Notario", color: "#8B5CF6", fields: [] },
   // Nothing to enter: Yandex Music is read from the OS (src-tauri/src/yandex_music.rs).
   { id: "integration_yandex_music", name: N_("Yandex Music"), color: "#FFEE00", fields: [] },
 ];
@@ -1241,12 +1245,66 @@ function paintFitted(canvas: HTMLCanvasElement, dpr: number, margin: number, pai
 function wardrobeSection(): HTMLElement {
   const ICON = 72;
   const note = h("span", { class: "hint" });
+  const targetBar = h("div", { class: "wardrobe-targets" });
   const grid = h("div", { class: "wardrobe-set" });
   const buttons = new Map<OutfitSelection, HTMLButtonElement>();
+  let selectedTarget: string | null = null;
 
   const nameOf = (sel: OutfitSelection) => (isSkinSelection(sel) ? skinLabel(sel) : t(OUTFIT_KEYS[sel]));
+
+  const buildTargets = () => {
+    const ids: string[] = [];
+    const pushUnique = (id: string) => {
+      if (id && !ids.includes(id)) ids.push(id);
+    };
+    pushUnique(settings.mainPill);
+    for (const id of settings.activeIntegrations) pushUnique(id);
+    pushUnique("integration_notario");
+    return [
+      { id: null as string | null, name: "Mochi", color: "#FFFFFF" },
+      ...ids.map((id) => {
+        const def = pillDefinition(id);
+        return {
+          id,
+          name: def?.name ?? id,
+          color: pillColor(id, def?.color ?? "#8B5CF6", settings.pillColors),
+        };
+      }),
+    ];
+  };
+
+  const renderTargets = () => {
+    clear(targetBar);
+    const list = buildTargets();
+    if (selectedTarget && !list.some((x) => x.id === selectedTarget)) {
+      selectedTarget = null;
+    }
+    for (const item of list) {
+      const hasOverride = item.id != null && Boolean(settings.pillOutfits?.[item.id]);
+      const btn = h(
+        "button",
+        {
+          class: `wardrobe-target${selectedTarget === item.id ? " on" : ""}`,
+          onclick: () => {
+            selectedTarget = item.id;
+            renderTargets();
+            refresh();
+          },
+        },
+        h("i", { class: "wardrobe-dot", style: `background:${item.color}` }),
+        h("span", { text: item.name }),
+        hasOverride ? h("i", { class: "wardrobe-tag" }) : null,
+      );
+      targetBar.append(btn);
+    }
+  };
+
   const refresh = () => {
-    const current = parseOutfit(settings.mochiOutfit);
+    renderTargets();
+    const raw = selectedTarget == null
+      ? settings.mochiOutfit
+      : (settings.pillOutfits?.[selectedTarget] ?? (selectedTarget === settings.mainPill ? settings.mochiOutfit : "none"));
+    const current = parseOutfit(raw);
     for (const [sel, button] of buttons) button.classList.toggle("on", sel === current);
     note.textContent = wardrobeHeader(null, current, new Date());
   };
@@ -1265,7 +1323,11 @@ function wardrobeSection(): HTMLElement {
       const button = h("button", { class: "wardrobe-pick", title: nameOf(sel), "aria-label": nameOf(sel) },
         canvas, h("span", { text: nameOf(sel) }));
       button.addEventListener("click", () => {
-        settings.mochiOutfit = sel;
+        if (selectedTarget == null) {
+          settings.mochiOutfit = sel;
+        } else {
+          settings.pillOutfits = { ...(settings.pillOutfits ?? {}), [selectedTarget]: sel };
+        }
         void save();
         refresh();
       });
@@ -1285,7 +1347,7 @@ function wardrobeSection(): HTMLElement {
     h("button", { text: t("Open skins folder"), onclick: () => void Bridge.openSkinsFolder() }),
     h("span", { class: "hint", text: t("Drop a skin file (.json) in it: it shows up here by itself.") }),
   );
-  return h("section", {}, h("h2", {}, h("span", { text: t("Wardrobe") }), note), grid, folder);
+  return h("section", {}, h("h2", {}, h("span", { text: t("Wardrobe") }), note), targetBar, grid, folder);
 }
 
 /**

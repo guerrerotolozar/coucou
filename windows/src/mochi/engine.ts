@@ -561,7 +561,7 @@ export class BotEngine {
 
   /** Wearing something visible: the body then turns as one piece when it rolls. */
   private get rigidRoll(): boolean {
-    return !this.isMini && this.outfit !== "none" && this.outfitPresence > 0.05;
+    return this.outfit !== "none" && this.outfitPresence > 0.05;
   }
 
   /** True while anything is still moving — lets the island stop its RAF loop. */
@@ -820,7 +820,7 @@ export class BotEngine {
     if (this.tilt !== 0) x.rotate(this.tilt);
     x.scale(this.sx, this.sy);
 
-    const dressed = !this.isMini && this.outfit !== "none";
+    const dressed = this.outfit !== "none";
     const head = dressed ? makeHead(R, this.yaw, this.pitch, this.physDx, this.physDy) : null;
     const outfitState = { presence: this.outfitPresence, morph: this.morph };
     if (head) drawOutfitBehind(x, this.outfit, head, outfitState);
@@ -887,7 +887,7 @@ export class BotEngine {
 
   /** How much of the outfit's body colour shows (the pumpkin's orange, a fruit skin's…); it comes and goes with the outfit. */
   private get pumpkinAlpha(): number {
-    if (this.isMini || !outfitBodyColors(this.outfit)) return 0;
+    if (!outfitBodyColors(this.outfit)) return 0;
     return Math.min(1, this.outfitPresence * 2.5) * (1 - this.morph);
   }
 

@@ -150,6 +150,13 @@ export const PILL_CATALOG: readonly PillDefinition[] = [
   // (src-tauri/src/yandex_music.rs); it has no official Linux client.
   { id: "integration_yandex_music", name: "Yandex Music", color: "#FFEE00", category: "service",
     subtitle: N_("Integration"), source: "n8n", support: "windows", connect: none },
+  // YTM Hybrid (ytm-hybrid.exe) through the Windows system media controls
+  // (src-tauri/src/ytmusic.rs).
+  { id: "integration_ytmusic", name: "YouTube Music", color: "#FF0033", category: "service",
+    subtitle: N_("Integration"), source: "n8n", support: "windows", connect: none },
+  // Notario: SLATE v2 local inbox pill (src-tauri/src/slate.rs). Color is editable in Settings → Integrations.
+  { id: "integration_notario", name: "Notario", color: "#8B5CF6", category: "service",
+    subtitle: N_("Integration"), source: "n8n", support: "yes", connect: none },
 ];
 
 /** The always-on pill unless the user picks another workspace tool. */

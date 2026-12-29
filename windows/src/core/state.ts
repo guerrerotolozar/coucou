@@ -12,7 +12,7 @@ import type { FileDiff } from "./diff";
 import type { Bindings } from "./shortcuts";
 import { DEFAULT_OUTFIT, type Outfit } from "../mochi/wardrobe";
 import { pillColor } from "./pill-colors";
-import { Spotify, musicPlaying } from "./spotify";
+import { SPOTIFY_ID, Spotify, YTMUSIC_ID, YTMusic, musicPlaying } from "./spotify";
 import { YandexMusic, yandexMusicPlaying } from "./yandex-music";
 
 export type AgentSource = "claudeCode" | "n8n" | "agent";
@@ -154,6 +154,8 @@ export interface Settings {
    * Same key and values as the Mac's "pillColors".
    */
   pillColors: Record<string, string>;
+  /** Optional per-pill outfit override, keyed by pill ID. */
+  pillOutfits: Record<string, string>;
   /**
    * Interface language: "" follows the system (when Coucou has its language,
    * else English), or one of src/i18n's ten codes ("fr", "pt-BR", "zh-Hans"…).
@@ -210,6 +212,7 @@ export const DEFAULT_SETTINGS: Settings = {
   shortcuts: {},
   mochiOutfit: DEFAULT_OUTFIT,
   pillColors: {},
+  pillOutfits: {},
   language: "",
 };
 
@@ -309,14 +312,26 @@ class AppState {
     return this.stateOverride ?? this.focusTask?.state ?? "idle";
   }
 
-  /** Spotify plays on a declared pill: Mochi dances (Linux; never on Windows yet). */
+  /** Spotify plays on a declared pill: Mochi dances. */
   get spotifyPlaying(): boolean {
-    return musicPlaying(Spotify.state, sanitizeDeclared(this.settings, this.os).activeIntegrations);
+    return musicPlaying(Spotify.state, sanitizeDeclared(this.settings, this.os).activeIntegrations, SPOTIFY_ID);
+  }
+
+  /** YTM Hybrid (ytm-hybrid.exe) plays on a declared pill: Mochi dances. */
+  get ytmusicPlaying(): boolean {
+    return musicPlaying(YTMusic.state, sanitizeDeclared(this.settings, this.os).activeIntegrations, YTMUSIC_ID);
   }
 
   /** Yandex Music plays on a declared pill: Mochi dances (Windows only). */
   get yandexMusicPlaying(): boolean {
     return yandexMusicPlaying(YandexMusic.state, sanitizeDeclared(this.settings, this.os).activeIntegrations);
+  }
+
+  /** Live colour of a pill (user's override in Settings → Integrations, or catalog default). */
+  pillColorFor(id: string): string {
+    const def = pillDefinition(id);
+    if (!def) return "#8B5CF6";
+    return pillColor(def.id, def.color, this.settings.pillColors);
   }
 
   get otherTasks(): AgentTask[] {
@@ -522,6 +537,21 @@ class AppState {
     }
     t.name = name;
     if (cwd) t.sessionCwd = cwd;
+    return t;
+  }
+
+  /**
+   * Ensures a catalog integration pill exists while dynamic work is running
+   * (e.g. Notario while SLATE refines or asks for clarification).
+   */
+  upsertDynamicIntegration(id: string): AgentTask | null {
+    let t = this.tasks.find((x) => x.id === id);
+    if (!t) {
+      const def = pillDefinition(id);
+      if (!def) return null;
+      t = taskFor(def, this.settings.pillColors);
+      this.insertAfterMain(t);
+    }
     return t;
   }
 

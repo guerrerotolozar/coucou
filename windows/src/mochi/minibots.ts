@@ -2,7 +2,9 @@
 // Each canvas owns a BotEngine; the island's frame loop ticks every live one.
 
 import { BotEngine, hexToRGB } from "./engine";
+import type { BotEmoteName } from "../core/layout";
 import type { AgentTask } from "../core/state";
+import type { Outfit } from "./wardrobe";
 
 interface MiniBot {
   canvas: HTMLCanvasElement;
@@ -24,7 +26,13 @@ const live = new Map<HTMLCanvasElement, MiniBot>();
  * `.frame(width: 22)`. Sizing the canvas itself to `bodySize` would shrink the
  * whole drawing to 60 %, which is what used to happen.
  */
-export function createMiniBot(task: AgentTask, bodySize: number, dancing?: () => boolean): HTMLElement {
+export function createMiniBot(
+  task: AgentTask,
+  bodySize: number,
+  dancing?: () => boolean,
+  outfit: Outfit = "none",
+  fullStyle = false,
+): HTMLElement {
   const slot = document.createElement("span");
   slot.className = "mini";
   slot.style.width = `${bodySize}px`;
@@ -40,9 +48,14 @@ export function createMiniBot(task: AgentTask, bodySize: number, dancing?: () =>
   slot.append(canvas);
 
   const engine = new BotEngine();
-  engine.isMini = true;
+  engine.isMini = !fullStyle;
   engine.bodyColor = hexToRGB(task.color);
   engine.setState(task.state, true);
+  // Subtle natural phase offset so secondary Mochis don't blink/breathe in lockstep with the main one.
+  let hash = 0;
+  for (let i = 0; i < task.id.length; i++) hash = (hash * 31 + task.id.charCodeAt(i)) | 0;
+  engine.update(0.7 + ((Math.abs(hash) % 13) * 0.1));
+  if (outfit !== "none") engine.setOutfit(outfit, false);
   if (task.emote) engine.setPermanentEmote(task.emote);
   if (task.miniEye) {
     engine.permanentEye = task.miniEye;
@@ -65,20 +78,38 @@ export function pruneMiniBots() {
   }
 }
 
-export function syncMiniBotStates(tasks: AgentTask[]) {
+export function syncMiniBotStates(tasks: AgentTask[], outfitFor?: (taskId: string) => Outfit) {
   for (const mb of live.values()) {
     const task = tasks.find((t) => t.id === mb.taskId);
     if (!task) continue;
     mb.engine.setState(task.state);
     mb.engine.bodyColor = hexToRGB(task.color);
+    if (outfitFor) mb.engine.setOutfit(outfitFor(mb.taskId), false);
   }
 }
 
-export function tickMiniBots(dt: number) {
+export function emoteMiniBot(taskId: string, emote: BotEmoteName) {
+  for (const mb of live.values()) {
+    if (mb.taskId === taskId) mb.engine.triggerEmote(emote);
+  }
+}
+
+export function miniBotsBusy(): boolean {
+  for (const mb of live.values()) {
+    if ((mb.dancing?.() ?? false) || mb.engine.busy) return true;
+  }
+  return false;
+}
+
+export function tickMiniBots(dt: number, look?: { x: number; y: number } | null) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   for (const mb of live.values()) {
     const ctx = mb.canvas.getContext("2d");
     if (!ctx) continue;
+    if (look) {
+      mb.engine.lookX = look.x;
+      mb.engine.lookY = look.y;
+    }
     mb.engine.setDancing(mb.dancing?.() ?? false);
     mb.engine.update(dt);
     // Sized at creation: the island may have moved to a monitor of another scale.
