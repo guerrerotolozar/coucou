@@ -55,7 +55,10 @@ const PARENT_POLL: Duration = Duration::from_millis(100);
 
 /// Fields that are pointless to forward and can be enormous (a whole file read,
 /// a full command output). The island never shows them.
-const DROPPED_FIELDS: &[&str] = &["tool_response", "tool_output", "transcript_path"];
+const DROPPED_FIELDS: &[&str] = &["tool_response", "tool_output", "transcript_path", "transcriptPath"];
+/// Tail window read from Antigravity's transcript.jsonl on Stop to extract the
+/// final assistant response.
+const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
 /// Longest string forwarded for any single field; the island truncates to far
 /// less than this anyway.
 const MAX_FIELD_LEN: usize = 2_000;
@@ -130,6 +133,13 @@ fn main() {
         print(reply::stdout(&args.agent, name, None, None));
         std::process::exit(0);
     };
+
+    // Internal Antigravity model rounds (`PreInvocation` with invocationNum > 0
+    // and `PostInvocation`) carry no new UI signal: answer immediately with no IPC.
+    if matches!(event.name.as_str(), "InvocationContinue" | "PostInvocation") {
+        print(reply::stdout(&args.agent, &event.name, None, None));
+        std::process::exit(0);
+    }
 
     // Only an agent whose decisions the island can give waits for one; any other
     // would be held for nothing, its decision being thrown away (reply.rs).
@@ -237,6 +247,34 @@ fn prepare(raw: &[u8], args: &Args, env: &dyn Fn(&str) -> Option<String>, cwd: &
     let name = normalize::refine(normalize::event(&raw_event), map);
     map.insert("hook_event_name".into(), Value::String(name.clone()));
 
+    // For Antigravity, look up the human-readable conversation title from
+    // `~/.gemini/antigravity/agyhub_summaries_proto.pb` (e.g. "Coucou").
+    if args.agent.eq_ignore_ascii_case("antigravity")
+        && map.get("session_title").and_then(Value::as_str).map(|s| s.trim().is_empty()).unwrap_or(true)
+    {
+        if let Some(sid) = map.get("session_id").and_then(Value::as_str) {
+            if let Some(title) = extract_antigravity_session_title(sid, env) {
+                map.insert("session_title".into(), Value::String(title));
+            }
+        }
+    }
+
+    // Antigravity's Stop payload omits `last_assistant_message`, but provides
+    // `transcriptPath`. Read the last PLANNER_RESPONSE text before dropping it.
+    if name == "Stop"
+        && map
+            .get("last_assistant_message")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
+        if let Some(path) = map.get("transcriptPath").and_then(Value::as_str) {
+            if let Some(reply) = extract_antigravity_reply(path) {
+                map.insert("last_assistant_message".into(), Value::String(reply));
+            }
+        }
+    }
+
     for field in DROPPED_FIELDS {
         map.remove(*field);
     }
@@ -275,6 +313,100 @@ fn prepare(raw: &[u8], args: &Args, env: &dyn Fn(&str) -> Option<String>, cwd: &
     let mut line = payload.to_string();
     line.push('\n');
     Some(Event { line, name, question })
+}
+
+/// Reads a protobuf varint starting at `i`, returning `(value, next_index)`.
+fn read_varint(buf: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    let mut val: usize = 0;
+    let mut shift: u32 = 0;
+    while i < buf.len() {
+        let byte = buf[i];
+        i += 1;
+        val |= ((byte & 0x7f) as usize) << shift;
+        if (byte & 0x80) == 0 {
+            return Some((val, i));
+        }
+        shift += 7;
+        if shift >= 63 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Parses Antigravity's `agyhub_summaries_proto.pb` map entry for `session_id`:
+/// field 1 (`0x0a`, key = uuid) followed by field 2 (`0x12`, summary message)
+/// whose field 1 (`0x0a`) is the UTF-8 conversation title.
+fn parse_agyhub_title(buf: &[u8], session_id: &str) -> Option<String> {
+    let id_bytes = session_id.as_bytes();
+    if id_bytes.is_empty() || id_bytes.len() > 127 {
+        return None;
+    }
+    let mut needle = Vec::with_capacity(2 + id_bytes.len());
+    needle.push(0x0a);
+    needle.push(id_bytes.len() as u8);
+    needle.extend_from_slice(id_bytes);
+
+    let mut pos = 0;
+    while pos + needle.len() < buf.len() {
+        let rel = buf[pos..].windows(needle.len()).position(|w| w == needle.as_slice())?;
+        let j = pos + rel + needle.len();
+        if j < buf.len() && buf[j] == 0x12 {
+            if let Some((mlen, k)) = read_varint(buf, j + 1) {
+                if mlen > 0 && k < buf.len() && buf[k] == 0x0a {
+                    if let Some((tlen, m)) = read_varint(buf, k + 1) {
+                        if tlen > 0 && m + tlen <= buf.len() {
+                            let title = String::from_utf8_lossy(&buf[m..m + tlen]).trim().to_string();
+                            if !title.is_empty() {
+                                return Some(title);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = pos + rel + 1;
+    }
+    None
+}
+
+fn extract_antigravity_session_title(session_id: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let home = env("USERPROFILE").or_else(|| env("HOME"))?;
+    let path = std::path::Path::new(&home)
+        .join(".gemini")
+        .join("antigravity")
+        .join("agyhub_summaries_proto.pb");
+    let buf = std::fs::read(path).ok()?;
+    parse_agyhub_title(&buf, session_id)
+}
+
+/// Reads the tail of an Antigravity `transcript.jsonl` and returns the content
+/// of the most recent `PLANNER_RESPONSE` entry that carries user-facing text.
+fn extract_antigravity_reply(path: &str) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TRANSCRIPT_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        if !line.contains("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        if let Some(content) = v.get("content").and_then(Value::as_str) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("Created At:") {
+                return Some(trimmed.chars().take(MAX_FIELD_LEN).collect());
+            }
+        }
+    }
+    None
 }
 
 /// Which terminal the session runs in. Unlike macOS, Coucou here accepts events

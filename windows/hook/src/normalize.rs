@@ -51,6 +51,9 @@ const ARG_ALIASES: &[(&str, &str)] = &[
     ("Url", "url"),
     ("Query", "query"),
     ("Pattern", "pattern"),
+    ("toolSummary", "summary"),
+    ("focus", "summary"),
+    ("Description", "summary"),
 ];
 
 fn non_empty_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -119,13 +122,42 @@ pub fn fields(map: &mut Map<String, Value>, env: &dyn Fn(&str) -> Option<String>
             map.insert("cwd".into(), Value::String(cwd));
         }
     }
+
+    if non_empty_str(map, "prompt").is_none() {
+        if let Some(input) = non_empty_str(map, "lastUserInput").map(str::to_string) {
+            map.insert("prompt".into(), Value::String(input));
+        }
+    }
 }
 
 /// The event once the payload is known: a stop that reports an error (Cursor's
-/// `status: "error"`) is a StopFailure.
+/// `status: "error"`, Antigravity's `terminationReason: "ERROR"`) is a
+/// StopFailure; Antigravity's `USER_CANCELED` is an Interrupt; `fullyIdle: false`
+/// means background tasks are still running; follow-up `PreInvocation` calls
+/// (`invocationNum > 0`) and `PostInvocation` are internal model rounds.
 pub fn refine(event: &str, map: &Map<String, Value>) -> String {
-    if event == "Stop" && map.get("status").and_then(Value::as_str) == Some("error") {
-        return "StopFailure".into();
+    if event == "UserPromptSubmit"
+        && map.get("invocationNum").and_then(Value::as_u64).is_some_and(|n| n > 0)
+    {
+        return "InvocationContinue".into();
+    }
+    if event == "PostToolUse"
+        && map.get("hookEventName").and_then(Value::as_str) == Some("PostInvocation")
+    {
+        return "PostInvocation".into();
+    }
+    if event == "Stop" {
+        if map.get("status").and_then(Value::as_str) == Some("error")
+            || map.get("terminationReason").and_then(Value::as_str) == Some("ERROR")
+        {
+            return "StopFailure".into();
+        }
+        if map.get("terminationReason").and_then(Value::as_str) == Some("USER_CANCELED") {
+            return "Interrupt".into();
+        }
+        if map.get("fullyIdle").and_then(Value::as_bool) == Some(false) {
+            return "BackgroundWait".into();
+        }
     }
     event.to_string()
 }
@@ -259,9 +291,31 @@ mod tests {
     #[test]
     fn a_stop_with_an_error_status_is_a_failure() {
         assert_eq!(refine("Stop", &obj(json!({ "status": "error" }))), "StopFailure");
+        assert_eq!(refine("Stop", &obj(json!({ "terminationReason": "ERROR" }))), "StopFailure");
+        assert_eq!(refine("Stop", &obj(json!({ "terminationReason": "USER_CANCELED" }))), "Interrupt");
+        assert_eq!(refine("Stop", &obj(json!({ "fullyIdle": false }))), "BackgroundWait");
+        assert_eq!(refine("Stop", &obj(json!({ "fullyIdle": true, "terminationReason": "NO_TOOL_CALL" }))), "Stop");
+        assert_eq!(refine("UserPromptSubmit", &obj(json!({ "invocationNum": 0 }))), "UserPromptSubmit");
+        assert_eq!(refine("UserPromptSubmit", &obj(json!({ "invocationNum": 2 }))), "InvocationContinue");
+        assert_eq!(refine("PostToolUse", &obj(json!({ "hookEventName": "PostInvocation" }))), "PostInvocation");
         for status in ["completed", "aborted"] {
             assert_eq!(refine("Stop", &obj(json!({ "status": status }))), "Stop");
         }
         assert_eq!(refine("PreToolUse", &obj(json!({ "status": "error" }))), "PreToolUse");
+    }
+
+    #[test]
+    fn antigravity_last_user_input_and_summaries_are_mapped() {
+        let mut m = obj(json!({
+            "conversationId": "conv-2",
+            "lastUserInput": "Fix Antigravity hooks",
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test", "toolSummary": "Run unit tests" }
+            }
+        }));
+        fields(&mut m, &no_env);
+        assert_eq!(m["prompt"], "Fix Antigravity hooks");
+        assert_eq!(m["tool_input"]["summary"], "Run unit tests");
     }
 }

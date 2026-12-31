@@ -796,8 +796,15 @@ function buildFinished(actions: ViewActions): ViewHost {
       // The final message, else the last step that is not a diff (FinishedView).
       const task = State.focusTask;
       title.textContent = task?.finalLine || (task && lastTextStep(task.steps)) || t("Session finished");
-      // Sessions from the Claude desktop app live there, not in a terminal.
-      const label = task?.id === "agent_claude-desktop" ? t("Open Claude") : t("Open terminal");
+      // Desktop-app agents open their own window rather than a terminal.
+      const label =
+        task?.id === "agent_claude-desktop"
+          ? t("Open Claude")
+          : task?.id === "agent_antigravity"
+            ? t("Open Antigravity")
+            : task?.id === "agent_opencode"
+              ? t("Open OpenCode")
+              : t("Open terminal");
       const span = open.firstElementChild as HTMLElement;
       if (span.textContent !== label) span.textContent = label;
     },

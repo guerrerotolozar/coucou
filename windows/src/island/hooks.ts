@@ -165,6 +165,8 @@ interface HookPayload {
   prompt?: string;
   /** Stop: the turn's final answer (Markdown) — Claude Code's, Hermes's, Codex's. */
   last_assistant_message?: string;
+  /** Antigravity conversation title (e.g. "Coucou", "Ecosistema Música Global…"). */
+  session_title?: string;
   tool_name?: string;
   tool_input?: Record<string, unknown>;
   /** Set by the relay when an edit was too big to forward whole (> 256 KB). */
@@ -218,20 +220,38 @@ const TOOL_LABELS: Record<string, string> = {
   MultiEdit: N_("Edits"),
   NotebookEdit: N_("Notebook"),
   PowerShell: N_("Runs"),
-  // Antigravity's tools (#298).
+  // Antigravity's tools (#298 + Antigravity 2.0).
   run_command: N_("Runs"),
   view_file: N_("Reads"),
+  read_file: N_("Reads"),
   write_to_file: N_("Writes"),
+  write_file: N_("Writes"),
   replace_file_content: N_("Edits"),
+  edit_file: N_("Edits"),
   read_url_content: N_("Fetches"),
   search_web: N_("Searches the web"),
   ask_question: N_("Needs input"),
+  update_focus: N_("Tasks"),
+  update_steps: N_("Tasks"),
+  invoke_subagent: N_("Agent"),
+  manage_task: N_("Tasks"),
 };
 
 function stepLabel(tool: string, input: Record<string, unknown>): string {
   const labelTool = tool === "ask_question" || tool.endsWith(":ask_question") ? "ask_question" : tool;
   const label = TOOL_LABELS[labelTool] ? t(TOOL_LABELS[labelTool]) : tool;
-  const str = (k: string) => (typeof input[k] === "string" ? (input[k] as string) : null);
+  const str = (k: string) => (typeof input[k] === "string" ? (input[k] as string).trim() : null);
+  const summary = str("summary");
+  if (tool === "update_focus" && summary) return summary.slice(0, 60);
+  if (tool === "update_steps" && Array.isArray(input.steps)) {
+    const active = (input.steps as Record<string, unknown>[]).find(
+      (s) => s && typeof s === "object" && s.status === "in_progress" && typeof s.title === "string",
+    );
+    if (active && typeof active.title === "string" && active.title.trim()) {
+      return active.title.trim().slice(0, 60);
+    }
+  }
+  if (summary) return `${label} · ${summary.slice(0, 50)}`;
   const cmd = str("command");
   if (cmd) return `${label} · ${cmd.slice(0, 40)}`;
   const path = str("path");
@@ -530,11 +550,22 @@ function handleHook(island: Island, payload: HookPayload) {
 
     case "Stop": {
       State.updateTask(agentId, "finished");
+      // For Antigravity, prefer the conversation title (and workspace name if
+      // different) so the finished card clearly names which chat just ended.
+      const sessionTitle = typeof payload.session_title === "string" ? payload.session_title.trim() : "";
+      const hasProject =
+        raw.length > 0 &&
+        raw.toLowerCase() !== "config" &&
+        raw.toLowerCase() !== sessionTitle.toLowerCase();
+      const agyLabel =
+        validAgent === "antigravity" && sessionTitle
+          ? `${t("Session finished")}: ${hasProject ? `${projectName} · ${sessionTitle}` : sessionTitle}`
+          : "";
       // Claude Code puts the turn's answer in the Stop payload itself, so there is
       // no transcript to read (the relay does not even forward its path). Other
       // agents report their last words the same way (Hermes, Codex) or as
       // `message`.
-      const finalText = toOneLine(payload.last_assistant_message ?? payload.message ?? "");
+      const finalText = agyLabel || toOneLine(payload.last_assistant_message ?? payload.message ?? "");
       if (finalText) {
         State.appendStep(agentId, finalText);
         const t = State.tasks.find((x) => x.id === agentId);
@@ -563,6 +594,16 @@ function handleHook(island: Island, payload: HookPayload) {
       );
       break;
     }
+
+    case "BackgroundWait":
+      // Antigravity ended its model turn while background tasks are still running
+      // (`fullyIdle: false`): keep working without celebrating prematurely.
+      ensurePill();
+      supersedeStop();
+      State.updateTask(agentId, "working");
+      State.appendStep(agentId, t("Waiting for background task…"));
+      surface("overview", false);
+      break;
 
     case "Interrupt":
       // Codex: the user stopped the turn. Back to idle, nothing to celebrate.
