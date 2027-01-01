@@ -272,6 +272,13 @@ export interface VitalsSnapshot {
   remote: RemoteVitals;
 }
 
+export interface BtAudioStatus {
+  running: boolean;
+  connected: boolean;
+  connectedCount: number;
+  deviceName: string | null;
+}
+
 export interface PhoneMemoryStatus {
   enabled: boolean;
 }
@@ -328,6 +335,11 @@ export const Bridge = {
 
   // ── Dual system load monitor (local PC + server/torre) ────────────────────
   vitalsSnapshot: () => call<VitalsSnapshot>("vitals_snapshot"),
+
+  // ── AudioPlaybackConnector2 (Audio 2→1 via apc2ctl.exe) ───────────────────
+  btAudioStatus: () => call<BtAudioStatus>("bt_audio_status"),
+  btAudioToggle: () => call<BtAudioStatus>("bt_audio_toggle"),
+  btAudioShow: () => call<boolean>("bt_audio_show"),
 
   reposition: () => call<void>("reposition"),
   fitZoom: (dpr: number) => call<boolean>("fit_zoom", { dpr }),

@@ -124,6 +124,36 @@ function stack(padLeft: number, padRight: number, ...children: Node[]): HTMLElem
 
 // ── Header ────────────────────────────────────────────────────────────────────
 
+function btAudioLinkSvg(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const el = document.createElementNS(ns, "svg");
+  el.setAttribute("viewBox", "0 0 24 24");
+  el.setAttribute("width", "18");
+  el.setAttribute("height", "18");
+  el.setAttribute("fill", "none");
+  el.setAttribute("stroke", "currentColor");
+  el.setAttribute("stroke-width", "1.75");
+  el.setAttribute("stroke-linecap", "round");
+  el.setAttribute("stroke-linejoin", "round");
+  const add = (tag: string, attrs: Record<string, string>) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    el.append(node);
+  };
+  add("path", { d: "M15.5 10.5V4.5A2 2 0 0 0 13.5 2.5h-7A2 2 0 0 0 4.5 4.5v15A2 2 0 0 0 6.5 21.5h5.5" });
+  add("line", { x1: "8.75", y1: "5", x2: "11.25", y2: "5" });
+  add("circle", { cx: "10", cy: "18.75", r: "0.6", fill: "currentColor", stroke: "none" });
+  add("path", { d: "M7.8 9.2l4.2 3.8-2.1 1.9V7.3l2.1 1.9-4.2 3.8", "stroke-width": "1.5" });
+  add("path", {
+    d: "M13.5 15.5h1.6l2.4-2v7l-2.4-2h-1.6a.6.6 0 0 1-.6-.6v-1.8a.6.6 0 0 1 .6-.6z",
+    fill: "currentColor",
+    stroke: "none",
+  });
+  add("path", { d: "M19.3 15.1a2.8 2.8 0 0 1 0 3.8", "stroke-width": "1.6" });
+  add("path", { d: "M21 13.5a5 5 0 0 1 0 7", "stroke-width": "1.6" });
+  return el;
+}
+
 export function buildHeader(actions: ViewActions): ViewHost {
   const tabHome = h("button", { class: "tab", title: tl("Overview"), onclick: () => go("overview") }, svg(ICONS.house, 17));
   const tabChat = h("button", { class: "tab", title: "Notario · SLATE", onclick: () => go("prompt") }, svg(ICONS.bubbleRound, 19));
@@ -132,6 +162,51 @@ export function buildHeader(actions: ViewActions): ViewHost {
     { class: "tab", title: "Vitals", onclick: () => go("vitals") },
     svg(ICONS.gauge, 17, { stroke: 1.7 }),
   );
+
+  let btBusy = false;
+  let btExpanded = false;
+  let btTimer: number | null = null;
+
+  const btAudioBtn = h(
+    "button",
+    {
+      class: "bt-audio",
+      title: "Conectar audio del S24 Ultra al PC",
+      onclick: () => {
+        if (btBusy) return;
+        btBusy = true;
+        btAudioBtn.classList.add("bt-busy");
+        actions.blip();
+        void Bridge.btAudioToggle().then((st) => {
+          btBusy = false;
+          btAudioBtn.classList.remove("bt-busy");
+          if (st) applyBtStatus(st.connected, st.deviceName);
+        });
+      },
+      oncontextmenu: (e: Event) => {
+        e.preventDefault();
+        actions.blip();
+        void Bridge.btAudioShow();
+      },
+    },
+    btAudioLinkSvg(),
+  );
+
+  function applyBtStatus(connected: boolean, deviceName: string | null) {
+    btAudioBtn.classList.toggle("bt-connected", connected);
+    btAudioBtn.title = connected
+      ? `Audio 2→1 conectado: ${deviceName || "S24 Ultra"} (clic para desconectar)`
+      : "Conectar audio del S24 Ultra al PC";
+  }
+
+  function refreshBtAudio() {
+    if (btBusy) return;
+    void Bridge.btAudioStatus().then((st) => {
+      if (st) applyBtStatus(st.connected, st.deviceName);
+    });
+  }
+
+  refreshBtAudio();
 
   const gearBtn = h("button", {
     title: tl("Settings"),
@@ -159,7 +234,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
     "div",
     { id: "header" },
     h("div", { class: "tabs" }, tabHome, tabChat, tabVitals),
-    h("div", { class: "header-actions" }, planPills, gearBtn, soundBtn, closeBtn),
+    h("div", { class: "header-actions" }, planPills, btAudioBtn, gearBtn, soundBtn, closeBtn),
   );
   const headerActions = el.lastElementChild as HTMLElement;
 
@@ -177,6 +252,15 @@ export function buildHeader(actions: ViewActions): ViewHost {
       soundBtn.append(svg(State.settings.soundEnabled ? ICONS.speakerLine : ICONS.speakerSlashLine, 18, { stroke: 1.6 }));
       closeBtn.style.display = State.pendingApproval ? "none" : "";
       syncPlanPills();
+      const expanded = State.mode === "expanded";
+      if (expanded && !btExpanded) {
+        refreshBtAudio();
+        if (btTimer == null) btTimer = window.setInterval(refreshBtAudio, 10_000);
+      } else if (!expanded && btExpanded && btTimer != null) {
+        window.clearInterval(btTimer);
+        btTimer = null;
+      }
+      btExpanded = expanded;
       el.style.opacity = v === "confused" ? "0" : "1";
     },
   };

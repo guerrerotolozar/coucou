@@ -1,7 +1,12 @@
-// YTM Hybrid (ytm-hybrid.exe) integration.
+// YTM Hybrid (ytm-hybrid.exe) + Arturo Music unified state integration.
 //
 // Windows reads the system media controls (SMTC) strictly for YTM Hybrid and
-// adjusts its mixer volume through Core Audio (ISimpleAudioVolume).
+// adjusts its mixer volume through Core Audio (ISimpleAudioVolume). When SMTC
+// omits the cover (e.g. `ArturoProvider` with `public_art = false`), Coucou
+// fetches the authenticated artwork from Arturo Music (`/api/music/artwork`)
+// using `%LOCALAPPDATA%\ytm-hybrid\arturo\credentials.json` without duplicating
+// secrets, and subscribes to `/api/music/events` (SSE) so remote playback (e.g.
+// S24 Ultra via Mochy-Music) also surfaces cleanly when local SMTC is idle.
 
 use tauri::AppHandle;
 
@@ -142,6 +147,7 @@ mod win {
         generation: u64,
         active: bool,
         wake: Option<Sender<Wake>>,
+        smtc_running: bool,
         state: PlayerState,
     }
 
@@ -150,6 +156,7 @@ mod win {
             generation: 0,
             active: false,
             wake: None,
+            smtc_running: false,
             state: PlayerState::default(),
         })
     });
@@ -157,6 +164,14 @@ mod win {
     /// Covers already read, cached by `art_url`; newest last.
     static ART: LazyLock<Mutex<VecDeque<(String, String)>>> =
         LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+    /// Latest unified playback snapshot from Arturo Music (`/api/music/state` & SSE).
+    static ARTURO_STATE: LazyLock<Mutex<Option<arturo::ArturoMusicState>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    /// In-flight artwork keys so we never hammer `/api/music/artwork` twice for the same track.
+    static ART_INFLIGHT: LazyLock<Mutex<std::collections::HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
     fn com() {
         unsafe {
@@ -192,13 +207,14 @@ mod win {
             let _ = old.send(Wake::Stop);
         }
         if on {
-            let app = app.clone();
+            let app_smtc = app.clone();
             let spawned = std::thread::Builder::new()
                 .name("coucou-ytmusic".into())
-                .spawn(move || listen(app, generation, tx, rx));
+                .spawn(move || listen(app_smtc, generation, tx, rx));
             if let Err(err) = spawned {
                 crate::log::line(format!("ytmusic: no listener thread: {err}"));
             }
+            arturo::spawn_sse(app.clone(), generation);
         } else {
             emit_state(app, &state);
         }
@@ -359,6 +375,7 @@ mod win {
             }
             let props = match read {
                 Some((snap, props)) => {
+                    s.smtc_running = true;
                     s.state.running = true;
                     s.state.installed = true;
                     s.state.track = snap.track;
@@ -373,47 +390,44 @@ mod win {
                     Some(props)
                 }
                 None => {
-                    s.state.running = false;
-                    s.state.installed = installed;
-                    s.state.clear(now);
+                    s.smtc_running = false;
+                    // Fall back to Arturo Music unified state (e.g. S24 Ultra via Mochy-Music)
+                    // when local YTM Hybrid SMTC is not active.
+                    let remote = ARTURO_STATE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .filter(|r| r.is_playing && r.track.is_some());
+                    if let Some(remote) = remote {
+                        arturo::apply_remote_to_state(&mut s.state, &remote, installed, now);
+                    } else {
+                        s.state.running = false;
+                        s.state.installed = installed;
+                        s.state.clear(now);
+                    }
                     None
                 }
             };
             (s.state.clone(), props)
         };
         emit_state(app, &state);
-        if let (Some(props), Some(track)) = (props, state.track.as_ref()) {
-            artwork(app, track, &props);
+        if let Some(track) = state.track.as_ref() {
+            if let Some(props) = props {
+                artwork(app, track, &props);
+            } else if let Some(art_url) = track.art_url.clone() {
+                arturo::spawn_artwork_for_key(app.clone(), art_url, track.title.clone());
+            }
         }
     }
 
     // ── Artwork ───────────────────────────────────────────────────────────────
 
-    fn artwork(app: &AppHandle, track: &Track, props: &MediaProperties) {
-        let Some(key) = track.art_url.clone() else { return };
-        if let Some(cached) = ART
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, d)| d.clone())
-        {
-            use tauri::Emitter;
-            let _ = app.emit_to(
-                crate::island::WINDOW_LABEL,
-                ARTWORK_EVENT,
-                Artwork { art_url: key, data_url: cached },
-            );
-            return;
-        }
-        let Some(data) = thumbnail(props).and_then(|bytes| data_url(&bytes)) else {
-            return;
-        };
+    pub(super) fn store_and_emit_artwork(app: &AppHandle, key: String, data: String) {
         {
             let mut art = ART.lock().unwrap_or_else(|e| e.into_inner());
             art.retain(|(k, _)| *k != key);
             art.push_back((key.clone(), data.clone()));
-            while art.len() > 8 {
+            while art.len() > 12 {
                 art.pop_front();
             }
         }
@@ -423,6 +437,80 @@ mod win {
             ARTWORK_EVENT,
             Artwork { art_url: key, data_url: data },
         );
+    }
+
+    pub(super) fn cached_artwork(key: &str) -> Option<String> {
+        ART.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, d)| d.clone())
+    }
+
+    fn artwork(app: &AppHandle, track: &Track, props: &MediaProperties) {
+        let Some(key) = track.art_url.clone() else { return };
+        if let Some(cached) = cached_artwork(&key) {
+            use tauri::Emitter;
+            let _ = app.emit_to(
+                crate::island::WINDOW_LABEL,
+                ARTWORK_EVENT,
+                Artwork { art_url: key, data_url: cached },
+            );
+            return;
+        }
+        if let Some(data) = thumbnail(props).and_then(|bytes| data_url(&bytes)) {
+            store_and_emit_artwork(app, key, data);
+            return;
+        }
+        // SMTC had no thumbnail (expected for YtmHybridClient's ArturoProvider
+        // where `public_art() == false`): fetch the authenticated cover from Arturo Music.
+        arturo::spawn_artwork_for_key(app.clone(), key, track.title.clone());
+    }
+
+    /// Called by the Arturo Music SSE listener whenever `/api/music/state` updates.
+    pub(super) fn on_arturo_update(app: &AppHandle, generation: u64, next: arturo::ArturoMusicState) {
+        {
+            let mut latest = ARTURO_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *latest = Some(next.clone());
+        }
+        let installed = crate::platform::ytmusic_installed();
+        let now = now_ms();
+        let (emit, smtc_art_target) = {
+            let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            if !(s.active && s.generation == generation) {
+                return;
+            }
+            if s.smtc_running {
+                // Local SMTC owns playback; only fill missing artwork if it matches.
+                let missing = s.state.track.as_ref().and_then(|t| {
+                    let key = t.art_url.clone()?;
+                    cached_artwork(&key).is_none().then(|| (key, t.title.clone()))
+                });
+                (None, missing)
+            } else if next.is_playing && next.track.is_some() {
+                arturo::apply_remote_to_state(&mut s.state, &next, installed, now);
+                (Some(s.state.clone()), None)
+            } else if s.state.running {
+                // Remote playback paused or stopped while SMTC is inactive.
+                s.state.playing = false;
+                if let Some(pos_ms) = next.position_ms {
+                    s.state.anchor(pos_ms / 1000.0, now);
+                }
+                (Some(s.state.clone()), None)
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(state) = emit {
+            emit_state(app, &state);
+            if let Some(track) = state.track.as_ref() {
+                if let Some(key) = track.art_url.clone() {
+                    arturo::spawn_artwork_for_key(app.clone(), key, track.title.clone());
+                }
+            }
+        } else if let Some((key, title)) = smtc_art_target {
+            arturo::spawn_artwork_for_key(app.clone(), key, title);
+        }
     }
 
     fn thumbnail(props: &MediaProperties) -> Option<Vec<u8>> {
@@ -606,6 +694,319 @@ mod win {
             emit_state(app, &state);
         }
         true
+    }
+
+    // ── Arturo Music gateway client (authenticated artwork + SSE state) ──────
+
+    pub(super) mod arturo {
+        use super::*;
+        use futures_util::StreamExt;
+        use serde_json::Value;
+        use std::time::Duration;
+
+        #[derive(Clone, Debug)]
+        pub struct Creds {
+            pub server: String,
+            pub api_key: String,
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq)]
+        pub struct ArturoTrack {
+            pub id: String,
+            pub title: String,
+            pub artist: String,
+            pub album: String,
+            pub duration_sec: f64,
+            pub artwork_url: Option<String>,
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq)]
+        pub struct ArturoMusicState {
+            pub track: Option<ArturoTrack>,
+            pub position_ms: Option<f64>,
+            pub is_playing: bool,
+            pub shuffle: bool,
+            pub repeat: bool,
+        }
+
+        pub fn load_creds() -> Option<Creds> {
+            let local = std::env::var_os("LOCALAPPDATA")?;
+            let path = std::path::PathBuf::from(local)
+                .join("ytm-hybrid")
+                .join("arturo")
+                .join("credentials.json");
+            let raw = std::fs::read_to_string(path).ok()?;
+            let v: Value = serde_json::from_str(&raw).ok()?;
+            let server = v.get("server")?.as_str()?.trim().trim_end_matches('/').to_string();
+            let api_key = v.get("api_key")?.as_str()?.trim().to_string();
+            if server.is_empty() || api_key.is_empty() {
+                return None;
+            }
+            Some(Creds { server, api_key })
+        }
+
+        pub fn resolve_url(server: &str, raw: &str) -> String {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
+            } else if trimmed.starts_with('/') {
+                format!("{}{}", server.trim_end_matches('/'), trimmed)
+            } else {
+                format!("{}/{}", server.trim_end_matches('/'), trimmed)
+            }
+        }
+
+        pub fn parse_state(v: &Value) -> Option<ArturoMusicState> {
+            if !v.is_object() {
+                return None;
+            }
+            let track = v.get("track").and_then(|t| {
+                let obj = t.as_object()?;
+                let title = obj.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                let id = obj
+                    .get("videoId")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&title)
+                    .to_string();
+                let artist = obj
+                    .get("artists")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let album_obj = obj.get("album").and_then(Value::as_object);
+                let album = album_obj
+                    .and_then(|a| a.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let artwork_url = obj
+                    .get("artworkUrl")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        album_obj
+                            .and_then(|a| a.get("artworkUrl"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string);
+                let duration_sec = obj
+                    .get("durationSec")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                Some(ArturoTrack { id, title, artist, album, duration_sec, artwork_url })
+            });
+            let position_ms = v.get("positionMs").and_then(Value::as_f64);
+            let is_playing = v.get("isPlaying").and_then(Value::as_bool).unwrap_or(false);
+            let shuffle = v.get("shuffle").and_then(Value::as_bool).unwrap_or(false);
+            let repeat = v
+                .get("repeat")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.eq_ignore_ascii_case("off") && !r.is_empty());
+            Some(ArturoMusicState { track, position_ms, is_playing, shuffle, repeat })
+        }
+
+        pub fn apply_remote_to_state(
+            state: &mut PlayerState,
+            remote: &ArturoMusicState,
+            installed: bool,
+            now: f64,
+        ) {
+            state.running = true;
+            state.installed = installed;
+            state.playing = remote.is_playing && remote.track.is_some();
+            state.shuffle = remote.shuffle;
+            state.repeat = remote.repeat;
+            state.anchor(remote.position_ms.unwrap_or(0.0) / 1000.0, now);
+            state.track = remote.track.as_ref().map(|t| Track {
+                id: format!("arturo:{}", t.id),
+                title: t.title.clone(),
+                artist: t.artist.clone(),
+                album: t.album.clone(),
+                duration: t.duration_sec,
+                art_url: t.artwork_url.clone().or_else(|| Some(format!("arturo:{}", t.id))),
+                object_path: String::new(),
+            });
+        }
+
+        fn http_client(timeout: Duration) -> Option<reqwest::Client> {
+            reqwest::Client::builder().timeout(timeout).build().ok()
+        }
+
+        async fn fetch_state(creds: &Creds) -> Option<ArturoMusicState> {
+            let client = http_client(Duration::from_secs(6))?;
+            let url = format!("{}/api/music/state", creds.server);
+            let resp = client
+                .get(&url)
+                .header("X-Arturo-Key", &creds.api_key)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body: Value = resp.json().await.ok()?;
+            parse_state(&body)
+        }
+
+        async fn fetch_artwork_bytes(creds: &Creds, artwork_url: &str) -> Option<Vec<u8>> {
+            let client = http_client(Duration::from_secs(8))?;
+            let full = resolve_url(&creds.server, artwork_url);
+            let resp = client
+                .get(&full)
+                .header("X-Arturo-Key", &creds.api_key)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = resp.bytes().await.ok()?;
+            if bytes.is_empty() || bytes.len() > ARTWORK_LIMIT {
+                return None;
+            }
+            Some(bytes.to_vec())
+        }
+
+        pub fn spawn_artwork_for_key(app: AppHandle, key: String, expected_title: String) {
+            if cached_artwork(&key).is_some() {
+                return;
+            }
+            {
+                let mut inflight = ART_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+                if !inflight.insert(key.clone()) {
+                    return;
+                }
+            }
+            tauri::async_runtime::spawn(async move {
+                let result = async {
+                    let creds = load_creds()?;
+                    // First try cached Arturo state if it matches or carries an artwork URL.
+                    let cached_url = ARTURO_STATE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(|st| st.track.as_ref())
+                        .filter(|t| {
+                            expected_title.is_empty()
+                                || t.title.eq_ignore_ascii_case(&expected_title)
+                                || key.starts_with("/api/music/artwork")
+                        })
+                        .and_then(|t| t.artwork_url.clone());
+
+                    let art_url = if key.starts_with("/api/music/artwork") {
+                        Some(key.clone())
+                    } else if let Some(u) = cached_url {
+                        Some(u)
+                    } else {
+                        let fresh = fetch_state(&creds).await?;
+                        {
+                            let mut latest = ARTURO_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                            *latest = Some(fresh.clone());
+                        }
+                        fresh.track.and_then(|t| {
+                            if expected_title.is_empty() || t.title.eq_ignore_ascii_case(&expected_title) {
+                                t.artwork_url
+                            } else {
+                                None
+                            }
+                        })
+                    }?;
+
+                    let bytes = fetch_artwork_bytes(&creds, &art_url).await?;
+                    data_url(&bytes)
+                }
+                .await;
+
+                {
+                    let mut inflight = ART_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+                    inflight.remove(&key);
+                }
+
+                if let Some(data) = result {
+                    store_and_emit_artwork(&app, key, data);
+                }
+            });
+        }
+
+        pub fn spawn_sse(app: AppHandle, generation: u64) {
+            tauri::async_runtime::spawn(async move {
+                let mut backoff = Duration::from_secs(3);
+                while current(generation) {
+                    let Some(creds) = load_creds() else {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        continue;
+                    };
+                    if let Some(snap) = fetch_state(&creds).await {
+                        on_arturo_update(&app, generation, snap);
+                    }
+                    let Ok(client) = reqwest::Client::builder().build() else {
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    };
+                    let url = format!("{}/api/music/events", creds.server);
+                    match client
+                        .get(&url)
+                        .header("X-Arturo-Key", &creds.api_key)
+                        .header("Accept", "text/event-stream")
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            backoff = Duration::from_secs(3);
+                            let mut stream = resp.bytes_stream();
+                            let mut buf = String::new();
+                            let mut current_event = String::new();
+                            while current(generation) {
+                                match stream.next().await {
+                                    Some(Ok(chunk)) => {
+                                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                                        while let Some(pos) = buf.find('\n') {
+                                            let line = buf[..pos].trim_end_matches('\r').to_string();
+                                            buf.drain(..=pos);
+                                            if line.is_empty() {
+                                                current_event.clear();
+                                            } else if let Some(ev) = line.strip_prefix("event:") {
+                                                current_event = ev.trim().to_string();
+                                            } else if let Some(data) = line.strip_prefix("data:") {
+                                                if current_event.is_empty() || current_event == "state" {
+                                                    if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                                                        if let Some(st) = parse_state(&v) {
+                                                            on_arturo_update(&app, generation, st);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !current(generation) {
+                        break;
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+            });
+        }
     }
 }
 

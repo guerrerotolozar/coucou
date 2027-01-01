@@ -696,6 +696,10 @@ fn focus_app(exe: &str) -> bool {
 /// `claude.exe` has no window of its own, so it is never the one picked),
 /// started from the Squirrel path or its registered MSIX protocol otherwise.
 fn ytm_hybrid_exe_path() -> Option<std::path::PathBuf> {
+    let unified = std::path::PathBuf::from(r"C:\Local\YtMusicGlobal\YtmHybridClient\target\release\ytm-hybrid.exe");
+    if unified.is_file() {
+        return Some(unified);
+    }
     let local = std::env::var_os("LOCALAPPDATA")?;
     let exe = std::path::PathBuf::from(local)
         .join("Programs")

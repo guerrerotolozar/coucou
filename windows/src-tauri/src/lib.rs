@@ -5,6 +5,7 @@ mod agents;
 mod agy_approvals;
 mod agy_rules;
 mod brain;
+mod bt_audio;
 mod clips;
 mod chat;
 mod claude;
@@ -1327,6 +1328,9 @@ pub fn run() {
             slate::slate_pending_clarifications,
             slate::slate_answer,
             vitals::vitals_snapshot,
+            bt_audio::bt_audio_status,
+            bt_audio::bt_audio_toggle,
+            bt_audio::bt_audio_show,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

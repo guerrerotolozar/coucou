@@ -362,6 +362,22 @@ body {
   color: var(--ink);
 }
 
+.header-actions button.bt-audio {
+  transition: color 0.16s ease, opacity 0.16s ease;
+}
+
+.header-actions button.bt-audio:hover {
+  color: var(--ink);
+}
+
+.header-actions button.bt-audio.bt-connected {
+  color: #22c55e;
+}
+
+.header-actions button.bt-audio.bt-busy {
+  opacity: 0.45;
+}
+
 #views {
   position: relative;
   flex: 1 1 auto;
