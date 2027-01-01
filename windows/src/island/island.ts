@@ -241,6 +241,7 @@ export class Island {
       setFocus: (id) => {
         State.setFocus(id);
         Sound.play("blip");
+        if (State.mode === "expanded" && isMediaPill(id)) this.grabKeyboard();
         // A pill with a waiting request opens on its card: going back to it
         // after looking at another pill brings the card up again.
         const req = State.pendingApproval;

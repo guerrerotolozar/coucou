@@ -580,6 +580,12 @@ function handleHook(island: Island, payload: HookPayload) {
         agentId,
         window.setTimeout(() => {
           stopTimers.delete(agentId);
+          // Close the finished alert card before clearing/removing the task so
+          // buildFinished never re-renders with the generic "Session finished"
+          // fallback once finalLine is gone.
+          if (State.mode === "expanded" && State.view === "finished" && State.focusId === agentId) {
+            island.collapse();
+          }
           // While the island is open the alert's card stays on its own pill, and the
           // pill you had comes back when it closes (island.ts), as on the Mac. An agent
           // pill about to go hands the front back now.

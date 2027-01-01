@@ -12,7 +12,7 @@ import type { BotEmoteName, IslandViewName } from "../core/layout";
 import { cyclePill, islandKeyAction, navigate, pillByNumber, type IslandKeyAction } from "../core/shortcuts";
 import { Sound } from "../core/sound";
 import { State } from "../core/state";
-import { Spotify, YTMusic, mediaStore, playerForPill, spotifyPosition, type MediaPlayerId } from "../core/spotify";
+import { mediaStore, playerForPill, spotifyPosition, type MediaPlayerId } from "../core/spotify";
 
 const CLAUDE_DESKTOP_ID = "agent_claude-desktop";
 const DOUBLE_TAP_MS = 450;
@@ -21,11 +21,7 @@ let lastMediaRightAt = 0;
 let lastMediaLeftAt = 0;
 
 function activeMediaPlayer(): MediaPlayerId | null {
-  const focused = playerForPill(State.focusTask?.id);
-  if (focused) return focused;
-  if (YTMusic.state.playing || YTMusic.state.track) return "ytmusic";
-  if (Spotify.state.playing || Spotify.state.track) return "spotify";
-  return null;
+  return playerForPill(State.focusTask?.id);
 }
 
 function togglePlay(player: MediaPlayerId) {
@@ -158,6 +154,7 @@ export function runGlobalShortcut(host: ShortcutHost, action: string, resume: ()
         host.reveal();
       } else if (State.mode === "compact") {
         host.alert("overview");
+        if (activeMediaPlayer()) host.grabKeyboard();
       }
       break;
 
@@ -207,6 +204,7 @@ export function runGlobalShortcut(host: ShortcutHost, action: string, resume: ()
         cyclePill(State.tasks.map((t) => t.id), State.focusTask?.id ?? null, action === "nextPill" ? 1 : -1),
         true,
       );
+      if (activeMediaPlayer()) host.grabKeyboard();
       break;
 
     case "muteToggle": {
@@ -316,7 +314,7 @@ export function registerShortcutHandlers(host: ShortcutHost, resume: () => void)
           togglePlay(player);
           return;
         }
-        if (player && e.code === "ArrowRight") {
+        if (player && (e.key === "ArrowRight" || e.code === "ArrowRight")) {
           e.preventDefault();
           e.stopPropagation();
           const now = Date.now();
@@ -328,7 +326,7 @@ export function registerShortcutHandlers(host: ShortcutHost, resume: () => void)
           }
           return;
         }
-        if (player && e.code === "ArrowLeft") {
+        if (player && (e.key === "ArrowLeft" || e.code === "ArrowLeft")) {
           e.preventDefault();
           e.stopPropagation();
           const now = Date.now();
