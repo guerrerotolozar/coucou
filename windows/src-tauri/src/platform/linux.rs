@@ -240,7 +240,7 @@ pub fn process_running(_exe: &str) -> bool {
     false
 }
 
-/// YTM Hybrid is a Windows desktop client.
+/// Mochy Desktop is a Windows desktop client.
 pub fn ytmusic_installed() -> bool {
     false
 }

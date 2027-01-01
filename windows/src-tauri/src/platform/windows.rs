@@ -695,38 +695,30 @@ fn focus_app(exe: &str) -> bool {
 /// The Claude desktop app: brought forward when it runs (Claude Code's own
 /// `claude.exe` has no window of its own, so it is never the one picked),
 /// started from the Squirrel path or its registered MSIX protocol otherwise.
-fn ytm_hybrid_exe_path() -> Option<std::path::PathBuf> {
-    let unified = std::path::PathBuf::from(r"C:\Local\YtMusicGlobal\YtmHybridClient\target\release\ytm-hybrid.exe");
-    if unified.is_file() {
-        return Some(unified);
-    }
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    let exe = std::path::PathBuf::from(local)
-        .join("Programs")
-        .join("YTM Hybrid")
-        .join("ytm-hybrid.exe");
-    exe.is_file().then_some(exe)
+fn mochy_exe_path() -> Option<std::path::PathBuf> {
+    let official = std::path::PathBuf::from(r"C:\Local\Mochy\Mochy Desktop\Mochy.exe");
+    official.is_file().then_some(official)
 }
 
-/// True when `ytm-hybrid.exe` is running or installed at its standard path.
+/// True when `Mochy.exe` is running or installed at its official path.
 pub fn ytmusic_installed() -> bool {
-    process_running("ytm-hybrid.exe") || ytm_hybrid_exe_path().is_some()
+    process_running("Mochy.exe") || mochy_exe_path().is_some()
 }
 
-/// Focuses a running `ytm-hybrid.exe` window, or launches it if installed.
+/// Focuses a running `Mochy.exe` window, or launches it if installed.
 pub fn open_ytmusic() -> bool {
-    let hybrid_pids: Vec<u32> = process_table()
+    let mochy_pids: Vec<u32> = process_table()
         .into_iter()
-        .filter(|(_, p)| p.exe.eq_ignore_ascii_case("ytm-hybrid.exe"))
+        .filter(|(_, p)| p.exe.eq_ignore_ascii_case("Mochy.exe"))
         .map(|(pid, _)| pid)
         .collect();
     if let Some((hwnd, _, _)) = top_windows()
         .into_iter()
-        .find(|(_, owner, _)| hybrid_pids.contains(owner))
+        .find(|(_, owner, _)| mochy_pids.contains(owner))
     {
         return bring_forward(hwnd);
     }
-    let Some(exe) = ytm_hybrid_exe_path() else {
+    let Some(exe) = mochy_exe_path() else {
         return false;
     };
     let mut cmd = std::process::Command::new(exe);

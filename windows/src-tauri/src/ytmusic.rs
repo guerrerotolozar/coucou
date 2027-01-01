@@ -1,12 +1,12 @@
-// YTM Hybrid (ytm-hybrid.exe) + Arturo Music unified state integration.
+// Mochy Desktop (`Mochy.exe`) + Bluetooth AVRCP (`AudioPlaybackConnector2`) SMTC integration.
 //
-// Windows reads the system media controls (SMTC) strictly for YTM Hybrid and
-// adjusts its mixer volume through Core Audio (ISimpleAudioVolume). When SMTC
-// omits the cover (e.g. `ArturoProvider` with `public_art = false`), Coucou
-// fetches the authenticated artwork from Arturo Music (`/api/music/artwork`)
-// using `%LOCALAPPDATA%\ytm-hybrid\arturo\credentials.json` without duplicating
-// secrets, and subscribes to `/api/music/events` (SSE) so remote playback (e.g.
-// S24 Ultra via Mochy-Music) also surfaces cleanly when local SMTC is idle.
+// Reads Windows SMTC sessions for Mochy Desktop and Bluetooth AVRCP (Audio 2→1 from S24 Ultra),
+// prioritizing whichever session is actively Playing (Mochy > Bluetooth AVRCP > paused Mochy > paused BT),
+// adjusts per-process volume through Core Audio (`ISimpleAudioVolume`), and resolves missing album art
+// cleanly via:
+//   1. WinRT SMTC `Thumbnail` (with a short 300 ms retry on track change)
+//   2. Local `C:\Local\Mochy\Mochy\Library.json` (`session.queue` + `songs`)
+//   3. Public iTunes Search API fallback (`300x300`, LRU-cached in memory, no API keys)
 
 use tauri::AppHandle;
 
@@ -18,16 +18,60 @@ use crate::spotify::{
 pub const PILL_ID: &str = "integration_ytmusic";
 const STATE_EVENT: &str = "ytmusic";
 const ARTWORK_EVENT: &str = "ytmusic-artwork";
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const MOCHY_LIBRARY_PATH: &str = r"C:\Local\Mochy\Mochy\Library.json";
 
-/// Matches only YTM Hybrid SMTC session identifiers.
-pub fn is_ytm_hybrid_app(app_id: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    Mochy,
+    Bluetooth,
+}
+
+/// Matches Mochy Desktop SMTC session identifiers (`Mochy.exe` / `souvlaki`).
+pub fn is_mochy_app(app_id: &str) -> bool {
+    app_id.to_ascii_lowercase().contains("mochy")
+}
+
+/// Matches Bluetooth AVRCP / AudioPlaybackConnector2 SMTC session identifiers.
+pub fn is_bt_avrcp_app(app_id: &str) -> bool {
     let lower = app_id.to_ascii_lowercase();
-    lower.contains("ytmhybrid") || lower.contains("ytm-hybrid") || lower.contains("ytm hybrid")
+    lower.contains("audioplaybackconnector")
+        || lower.contains("btavrcp")
+        || lower.contains("bthavrcp")
+        || lower.contains("bluetooth")
+        || lower.contains("avrcp")
+        || lower.contains("a2dp")
+}
+
+pub fn classify_app(app_id: &str) -> Option<SessionKind> {
+    if is_mochy_app(app_id) {
+        Some(SessionKind::Mochy)
+    } else if is_bt_avrcp_app(app_id) {
+        Some(SessionKind::Bluetooth)
+    } else {
+        None
+    }
+}
+
+/// Priority score for choosing the active session when multiple SMTC sessions exist:
+/// Playing Mochy (4) > Playing BT AVRCP (3) > Paused Mochy (2) > Paused BT AVRCP (1).
+pub fn session_priority(kind: SessionKind, playing: bool) -> u8 {
+    match (kind, playing) {
+        (SessionKind::Mochy, true) => 4,
+        (SessionKind::Bluetooth, true) => 3,
+        (SessionKind::Mochy, false) => 2,
+        (SessionKind::Bluetooth, false) => 1,
+    }
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub fn is_ytm_hybrid_exe(file_name: &str) -> bool {
-    file_name.eq_ignore_ascii_case("ytm-hybrid.exe")
+pub fn is_mochy_exe(file_name: &str) -> bool {
+    file_name.eq_ignore_ascii_case("Mochy.exe")
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn is_apc2_exe(file_name: &str) -> bool {
+    file_name.to_ascii_lowercase().contains("audioplaybackconnector")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -36,9 +80,137 @@ fn emit_state(app: &AppHandle, state: &PlayerState) {
     let _ = app.emit_to(crate::island::WINDOW_LABEL, STATE_EVENT, state);
 }
 
+// ── Artwork metadata lookup helpers (pure Rust, unit-tested) ─────────────────
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn norm_text(raw: &str) -> String {
+    raw.to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn strip_parens(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0u32;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    norm_text(&out)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn extract_item_thumbnail(item: &serde_json::Value, target_title: &str, target_artist: &str) -> Option<(u8, String)> {
+    let obj = item.as_object()?;
+    let title = obj.get("title")?.as_str()?.trim();
+    let thumb = obj
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))?;
+
+    let item_title = norm_text(title);
+    let item_title_base = strip_parens(title);
+    let q_title = norm_text(target_title);
+    let q_title_base = strip_parens(target_title);
+    if q_title.is_empty() {
+        return None;
+    }
+    let title_exact = item_title == q_title || (!q_title_base.is_empty() && item_title_base == q_title_base);
+    let title_loose = item_title.contains(&q_title) || q_title.contains(&item_title);
+    if !title_exact && !title_loose {
+        return None;
+    }
+
+    let artists = obj
+        .get("artists")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let item_artist = norm_text(&artists);
+    let q_artist = norm_text(target_artist);
+    let artist_match = !q_artist.is_empty()
+        && !item_artist.is_empty()
+        && (item_artist.contains(&q_artist)
+            || q_artist.contains(&item_artist)
+            || q_artist
+                .split_whitespace()
+                .any(|w| w.len() >= 3 && item_artist.contains(w)));
+
+    let score = match (title_exact, artist_match) {
+        (true, true) => 4,
+        (true, false) if q_artist.is_empty() => 3,
+        (false, true) => 2,
+        (true, false) => 1,
+        (false, false) => return None,
+    };
+    Some((score, thumb.to_string()))
+}
+
+/// Searches Mochy Desktop's `Library.json` (`session.queue` first, then `songs.<id>.item`)
+/// for the best-matching thumbnail URL for `(title, artist)`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn find_library_thumbnail(raw_json: &str, title: &str, artist: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let mut best: Option<(u8, String)> = None;
+
+    if let Some(queue) = root
+        .get("session")
+        .and_then(|s| s.get("queue"))
+        .and_then(|q| q.as_array())
+    {
+        for item in queue {
+            if let Some((score, url)) = extract_item_thumbnail(item, title, artist) {
+                if score == 4 {
+                    return Some(url);
+                }
+                if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                    best = Some((score, url));
+                }
+            }
+        }
+    }
+
+    if let Some(songs) = root.get("songs").and_then(|s| s.as_object()) {
+        for entry in songs.values() {
+            let item = entry.get("item").unwrap_or(entry);
+            if let Some((score, url)) = extract_item_thumbnail(item, title, artist) {
+                if score == 4 {
+                    return Some(url);
+                }
+                if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                    best = Some((score, url));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, u)| u)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn upscale_itunes_artwork(url: &str) -> String {
+    url.replace("100x100bb", "300x300bb")
+        .replace("100x100", "300x300")
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
-/// The player as it is now, read again from YTM Hybrid.
+/// The player as it is now, read again from Mochy Desktop / Bluetooth AVRCP.
 #[tauri::command]
 pub async fn ytmusic_refresh(app: AppHandle) -> Option<PlayerState> {
     #[cfg(windows)]
@@ -72,7 +244,7 @@ pub async fn ytmusic_control(app: AppHandle, action: String, value: Option<f64>)
     }
 }
 
-/// Brings a running `ytm-hybrid.exe` window forward, or launches it.
+/// Brings a running `Mochy.exe` window forward, or launches it.
 #[tauri::command]
 pub async fn ytmusic_open() -> bool {
     #[cfg(windows)]
@@ -87,7 +259,7 @@ pub async fn ytmusic_open() -> bool {
     }
 }
 
-/// For Settings: whether `ytm-hybrid.exe` is running or installed.
+/// For Settings: whether `Mochy.exe` is running or installed.
 #[tauri::command]
 pub fn ytmusic_installed() -> bool {
     crate::platform::ytmusic_installed()
@@ -105,14 +277,15 @@ pub fn sync(app: &AppHandle, active_integrations: &[String]) {
     let _ = (app, on);
 }
 
-// ── Windows: SMTC + per-process mixer volume ──────────────────────────────────
+// ── Windows: SMTC (Mochy + Bluetooth AVRCP) + per-process mixer volume ───────
 
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{LazyLock, Mutex};
+    use std::time::Duration;
 
     use windows::core::Interface;
     use windows::Foundation::TypedEventHandler;
@@ -147,7 +320,7 @@ mod win {
         generation: u64,
         active: bool,
         wake: Option<Sender<Wake>>,
-        smtc_running: bool,
+        active_kind: Option<SessionKind>,
         state: PlayerState,
     }
 
@@ -156,7 +329,7 @@ mod win {
             generation: 0,
             active: false,
             wake: None,
-            smtc_running: false,
+            active_kind: None,
             state: PlayerState::default(),
         })
     });
@@ -165,13 +338,9 @@ mod win {
     static ART: LazyLock<Mutex<VecDeque<(String, String)>>> =
         LazyLock::new(|| Mutex::new(VecDeque::new()));
 
-    /// Latest unified playback snapshot from Arturo Music (`/api/music/state` & SSE).
-    static ARTURO_STATE: LazyLock<Mutex<Option<arturo::ArturoMusicState>>> =
-        LazyLock::new(|| Mutex::new(None));
-
-    /// In-flight artwork keys so we never hammer `/api/music/artwork` twice for the same track.
-    static ART_INFLIGHT: LazyLock<Mutex<std::collections::HashSet<String>>> =
-        LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+    /// In-flight cover lookups so track events never trigger duplicate downloads.
+    static ART_INFLIGHT: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
 
     fn com() {
         unsafe {
@@ -193,6 +362,7 @@ mod win {
             }
             s.active = on;
             s.generation += 1;
+            s.active_kind = None;
             s.state = PlayerState {
                 installed: crate::platform::ytmusic_installed(),
                 ..PlayerState::default()
@@ -207,14 +377,13 @@ mod win {
             let _ = old.send(Wake::Stop);
         }
         if on {
-            let app_smtc = app.clone();
+            let app = app.clone();
             let spawned = std::thread::Builder::new()
                 .name("coucou-ytmusic".into())
-                .spawn(move || listen(app_smtc, generation, tx, rx));
+                .spawn(move || listen(app, generation, tx, rx));
             if let Err(err) = spawned {
                 crate::log::line(format!("ytmusic: no listener thread: {err}"));
             }
-            arturo::spawn_sse(app.clone(), generation);
         } else {
             emit_state(app, &state);
         }
@@ -239,17 +408,21 @@ mod win {
                 .ok()
         };
 
-        let mut bound: Option<Bound> = None;
+        let mut bound: Vec<Bound> = Vec::new();
         let mut rebind = true;
         while current(generation) {
             if rebind {
-                if let Some(b) = bound.take() {
+                for b in bound.drain(..) {
                     b.unbind();
                 }
-                bound = find_session(&manager).and_then(|s| Bound::bind(s, &tx));
+                bound = find_candidate_sessions(&manager)
+                    .into_iter()
+                    .filter_map(|(kind, s)| Bound::bind(kind, s, &tx))
+                    .collect();
                 rebind = false;
             }
-            read_and_emit(&app, generation, bound.as_ref().map(|b| &b.session));
+            let best = pick_best_bound(&bound);
+            read_and_emit(&app, generation, best);
 
             let mut stop = false;
             match rx.recv() {
@@ -269,7 +442,7 @@ mod win {
             }
         }
 
-        if let Some(b) = bound {
+        for b in bound {
             b.unbind();
         }
         if let Some(token) = sessions_token {
@@ -278,18 +451,19 @@ mod win {
     }
 
     struct Bound {
+        kind: SessionKind,
         session: Session,
         tokens: [Option<i64>; 3],
     }
 
     impl Bound {
-        fn bind(session: Session, tx: &Sender<Wake>) -> Option<Bound> {
+        fn bind(kind: SessionKind, session: Session, tx: &Sender<Wake>) -> Option<Bound> {
             let tokens = [
                 session.MediaPropertiesChanged(&wake_on(tx)).ok(),
                 session.PlaybackInfoChanged(&wake_on(tx)).ok(),
                 session.TimelinePropertiesChanged(&wake_on(tx)).ok(),
             ];
-            Some(Bound { session, tokens })
+            Some(Bound { kind, session, tokens })
         }
 
         fn unbind(self) {
@@ -316,14 +490,41 @@ mod win {
         })
     }
 
-    fn find_session(manager: &Manager) -> Option<Session> {
-        let sessions = manager.GetSessions().ok()?;
-        (0..sessions.Size().ok()?)
+    fn find_candidate_sessions(manager: &Manager) -> Vec<(SessionKind, Session)> {
+        let Ok(sessions) = manager.GetSessions() else {
+            return Vec::new();
+        };
+        let Ok(len) = sessions.Size() else {
+            return Vec::new();
+        };
+        (0..len)
             .filter_map(|i| sessions.GetAt(i).ok())
-            .find(|s| {
-                s.SourceAppUserModelId()
-                    .is_ok_and(|id| is_ytm_hybrid_app(&id.to_string_lossy()))
+            .filter_map(|s| {
+                let app_id = s.SourceAppUserModelId().ok()?.to_string_lossy();
+                let kind = classify_app(&app_id)?;
+                Some((kind, s))
             })
+            .collect()
+    }
+
+    fn is_session_playing(session: &Session) -> bool {
+        session
+            .GetPlaybackInfo()
+            .and_then(|i| i.PlaybackStatus())
+            .is_ok_and(|st| st == Status::Playing)
+    }
+
+    fn pick_best_bound(bound: &[Bound]) -> Option<(SessionKind, &Session)> {
+        bound
+            .iter()
+            .max_by_key(|b| session_priority(b.kind, is_session_playing(&b.session)))
+            .map(|b| (b.kind, &b.session))
+    }
+
+    fn find_best_session(manager: &Manager) -> Option<(SessionKind, Session)> {
+        find_candidate_sessions(manager)
+            .into_iter()
+            .max_by_key(|(kind, s)| session_priority(*kind, is_session_playing(s)))
     }
 
     // ── Reading ───────────────────────────────────────────────────────────────
@@ -363,9 +564,9 @@ mod win {
         Ok((snapshot, props))
     }
 
-    fn read_and_emit(app: &AppHandle, generation: u64, session: Option<&Session>) {
-        let read = session.and_then(|s| snapshot(s).ok());
-        let volume = read.as_ref().and_then(|_| hybrid_volume());
+    fn read_and_emit(app: &AppHandle, generation: u64, selected: Option<(SessionKind, &Session)>) {
+        let read = selected.and_then(|(kind, s)| snapshot(s).ok().map(|r| (kind, r)));
+        let volume = read.as_ref().and_then(|(kind, _)| player_volume(*kind));
         let now = now_ms();
         let installed = crate::platform::ytmusic_installed();
         let (state, props) = {
@@ -374,8 +575,8 @@ mod win {
                 return;
             }
             let props = match read {
-                Some((snap, props)) => {
-                    s.smtc_running = true;
+                Some((kind, (snap, props))) => {
+                    s.active_kind = Some(kind);
                     s.state.running = true;
                     s.state.installed = true;
                     s.state.track = snap.track;
@@ -390,44 +591,29 @@ mod win {
                     Some(props)
                 }
                 None => {
-                    s.smtc_running = false;
-                    // Fall back to Arturo Music unified state (e.g. S24 Ultra via Mochy-Music)
-                    // when local YTM Hybrid SMTC is not active.
-                    let remote = ARTURO_STATE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                        .filter(|r| r.is_playing && r.track.is_some());
-                    if let Some(remote) = remote {
-                        arturo::apply_remote_to_state(&mut s.state, &remote, installed, now);
-                    } else {
-                        s.state.running = false;
-                        s.state.installed = installed;
-                        s.state.clear(now);
-                    }
+                    s.active_kind = None;
+                    s.state.running = false;
+                    s.state.installed = installed;
+                    s.state.clear(now);
                     None
                 }
             };
             (s.state.clone(), props)
         };
         emit_state(app, &state);
-        if let Some(track) = state.track.as_ref() {
-            if let Some(props) = props {
-                artwork(app, track, &props);
-            } else if let Some(art_url) = track.art_url.clone() {
-                arturo::spawn_artwork_for_key(app.clone(), art_url, track.title.clone());
-            }
+        if let (Some(props), Some(track)) = (props, state.track.as_ref()) {
+            artwork(app, track, &props);
         }
     }
 
-    // ── Artwork ───────────────────────────────────────────────────────────────
+    // ── Artwork: SMTC Thumbnail -> Mochy Library.json -> iTunes Search API ───
 
-    pub(super) fn store_and_emit_artwork(app: &AppHandle, key: String, data: String) {
+    fn store_and_emit_artwork(app: &AppHandle, key: String, data: String) {
         {
             let mut art = ART.lock().unwrap_or_else(|e| e.into_inner());
             art.retain(|(k, _)| *k != key);
             art.push_back((key.clone(), data.clone()));
-            while art.len() > 12 {
+            while art.len() > 32 {
                 art.pop_front();
             }
         }
@@ -439,7 +625,7 @@ mod win {
         );
     }
 
-    pub(super) fn cached_artwork(key: &str) -> Option<String> {
+    fn cached_artwork(key: &str) -> Option<String> {
         ART.lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -458,59 +644,13 @@ mod win {
             );
             return;
         }
+        // Level 1: immediate WinRT SMTC thumbnail.
         if let Some(data) = thumbnail(props).and_then(|bytes| data_url(&bytes)) {
             store_and_emit_artwork(app, key, data);
             return;
         }
-        // SMTC had no thumbnail (expected for YtmHybridClient's ArturoProvider
-        // where `public_art() == false`): fetch the authenticated cover from Arturo Music.
-        arturo::spawn_artwork_for_key(app.clone(), key, track.title.clone());
-    }
-
-    /// Called by the Arturo Music SSE listener whenever `/api/music/state` updates.
-    pub(super) fn on_arturo_update(app: &AppHandle, generation: u64, next: arturo::ArturoMusicState) {
-        {
-            let mut latest = ARTURO_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            *latest = Some(next.clone());
-        }
-        let installed = crate::platform::ytmusic_installed();
-        let now = now_ms();
-        let (emit, smtc_art_target) = {
-            let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            if !(s.active && s.generation == generation) {
-                return;
-            }
-            if s.smtc_running {
-                // Local SMTC owns playback; only fill missing artwork if it matches.
-                let missing = s.state.track.as_ref().and_then(|t| {
-                    let key = t.art_url.clone()?;
-                    cached_artwork(&key).is_none().then(|| (key, t.title.clone()))
-                });
-                (None, missing)
-            } else if next.is_playing && next.track.is_some() {
-                arturo::apply_remote_to_state(&mut s.state, &next, installed, now);
-                (Some(s.state.clone()), None)
-            } else if s.state.running {
-                // Remote playback paused or stopped while SMTC is inactive.
-                s.state.playing = false;
-                if let Some(pos_ms) = next.position_ms {
-                    s.state.anchor(pos_ms / 1000.0, now);
-                }
-                (Some(s.state.clone()), None)
-            } else {
-                (None, None)
-            }
-        };
-        if let Some(state) = emit {
-            emit_state(app, &state);
-            if let Some(track) = state.track.as_ref() {
-                if let Some(key) = track.art_url.clone() {
-                    arturo::spawn_artwork_for_key(app.clone(), key, track.title.clone());
-                }
-            }
-        } else if let Some((key, title)) = smtc_art_target {
-            arturo::spawn_artwork_for_key(app.clone(), key, title);
-        }
+        // Level 1b (300 ms retry) + Level 2 (Library.json) + Level 3 (iTunes Search API).
+        spawn_fallback_artwork(app.clone(), key, track.title.clone(), track.artist.clone());
     }
 
     fn thumbnail(props: &MediaProperties) -> Option<Vec<u8>> {
@@ -526,9 +666,127 @@ mod win {
         Some(bytes)
     }
 
-    // ── Volume: ytm-hybrid.exe in the Windows mixer ───────────────────────────
+    fn retry_smtc_thumbnail(expected_title: &str) -> Option<Vec<u8>> {
+        com();
+        let manager = Manager::RequestAsync().and_then(|op| op.get()).ok()?;
+        let (_, session) = find_best_session(&manager)?;
+        let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+        let title = props.Title().ok()?.to_string_lossy();
+        if !expected_title.is_empty() && !title.eq_ignore_ascii_case(expected_title) {
+            return None;
+        }
+        thumbnail(&props)
+    }
 
-    fn hybrid_audio() -> Vec<ISimpleAudioVolume> {
+    async fn fetch_image_bytes(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() || bytes.len() > ARTWORK_LIMIT {
+            return None;
+        }
+        Some(bytes.to_vec())
+    }
+
+    async fn fetch_itunes_artwork_url(
+        client: &reqwest::Client,
+        title: &str,
+        artist: &str,
+    ) -> Option<String> {
+        let term = format!("{} {}", artist.trim(), title.trim()).trim().to_string();
+        if term.is_empty() {
+            return None;
+        }
+        let url = reqwest::Url::parse_with_params(
+            "https://itunes.apple.com/search",
+            &[("term", term.as_str()), ("entity", "song"), ("limit", "1")],
+        )
+        .ok()?;
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        let raw = body
+            .get("results")?
+            .as_array()?
+            .first()?
+            .get("artworkUrl100")?
+            .as_str()?;
+        Some(upscale_itunes_artwork(raw))
+    }
+
+    fn spawn_fallback_artwork(app: AppHandle, key: String, title: String, artist: String) {
+        if cached_artwork(&key).is_some() {
+            return;
+        }
+        {
+            let mut inflight = ART_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(key.clone()) {
+                return;
+            }
+        }
+        tauri::async_runtime::spawn(async move {
+            let result = async {
+                // Short retry for WinRT SMTC (souvlaki resolves remote URIs asynchronously).
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let title_for_retry = title.clone();
+                if let Ok(Some(bytes)) =
+                    tauri::async_runtime::spawn_blocking(move || retry_smtc_thumbnail(&title_for_retry))
+                        .await
+                {
+                    if let Some(d) = data_url(&bytes) {
+                        return Some(d);
+                    }
+                }
+
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(6))
+                    .build()
+                    .ok()?;
+
+                // Level 2: local Mochy Desktop Library.json (`session.queue` + `songs`).
+                let title_for_lib = title.clone();
+                let artist_for_lib = artist.clone();
+                let lib_url = tauri::async_runtime::spawn_blocking(move || {
+                    let raw = std::fs::read_to_string(MOCHY_LIBRARY_PATH).ok()?;
+                    find_library_thumbnail(&raw, &title_for_lib, &artist_for_lib)
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(url) = lib_url {
+                    if let Some(bytes) = fetch_image_bytes(&client, &url).await {
+                        if let Some(d) = data_url(&bytes) {
+                            return Some(d);
+                        }
+                    }
+                }
+
+                // Level 3: public iTunes Search API (300x300, no API keys).
+                let itunes_url = fetch_itunes_artwork_url(&client, &title, &artist).await?;
+                let bytes = fetch_image_bytes(&client, &itunes_url).await?;
+                data_url(&bytes)
+            }
+            .await;
+
+            {
+                let mut inflight = ART_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+                inflight.remove(&key);
+            }
+
+            if let Some(data) = result {
+                store_and_emit_artwork(&app, key, data);
+            }
+        });
+    }
+
+    // ── Volume: Mochy.exe / AudioPlaybackConnector2 in Windows mixer ─────────
+
+    fn player_audio(kind: SessionKind) -> Vec<ISimpleAudioVolume> {
         com();
         let mut out = Vec::new();
         unsafe {
@@ -550,7 +808,7 @@ mod win {
                 let Ok(control) = sessions.GetSession(i) else { continue };
                 let Ok(control) = control.cast::<IAudioSessionControl2>() else { continue };
                 let pid = control.GetProcessId().unwrap_or(0);
-                if pid != 0 && is_hybrid_process(pid) {
+                if pid != 0 && is_matching_process(pid, kind) {
                     if let Ok(volume) = control.cast::<ISimpleAudioVolume>() {
                         out.push(volume);
                     }
@@ -560,7 +818,7 @@ mod win {
         out
     }
 
-    fn is_hybrid_process(pid: u32) -> bool {
+    fn is_matching_process(pid: u32, kind: SessionKind) -> bool {
         unsafe {
             let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                 return false;
@@ -578,18 +836,24 @@ mod win {
                 return false;
             }
             let path = String::from_utf16_lossy(&buf[..len as usize]);
-            path.rsplit(['\\', '/']).next().is_some_and(is_ytm_hybrid_exe)
+            let Some(exe) = path.rsplit(['\\', '/']).next() else {
+                return false;
+            };
+            match kind {
+                SessionKind::Mochy => is_mochy_exe(exe),
+                SessionKind::Bluetooth => is_apc2_exe(exe) || is_mochy_exe(exe),
+            }
         }
     }
 
-    fn hybrid_volume() -> Option<i32> {
-        let level = unsafe { hybrid_audio().first()?.GetMasterVolume().ok()? };
+    fn player_volume(kind: SessionKind) -> Option<i32> {
+        let level = unsafe { player_audio(kind).first()?.GetMasterVolume().ok()? };
         Some((level * 100.0).round().clamp(0.0, 100.0) as i32)
     }
 
-    fn set_hybrid_volume(percent: f64) -> bool {
+    fn set_player_volume(kind: SessionKind, percent: f64) -> bool {
         let level = (percent / 100.0).clamp(0.0, 1.0) as f32;
-        let sessions = hybrid_audio();
+        let sessions = player_audio(kind);
         let mut done = false;
         for volume in &sessions {
             done |= unsafe { volume.SetMasterVolume(level, std::ptr::null()).is_ok() };
@@ -609,23 +873,27 @@ mod win {
         };
         com();
         let manager = Manager::RequestAsync().and_then(|op| op.get()).ok();
-        let session = manager.as_ref().and_then(find_session);
-        read_and_emit(app, generation, session.as_ref());
+        let selected = manager.as_ref().and_then(find_best_session);
+        read_and_emit(
+            app,
+            generation,
+            selected.as_ref().map(|(k, s)| (*k, s)),
+        );
         let s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         (s.active && s.generation == generation).then(|| s.state.clone())
     }
 
     pub fn control(app: &AppHandle, action: &str, value: Option<f64>) -> bool {
-        let state = {
+        let (state, active_kind) = {
             let s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             if !(s.active && s.state.running) {
                 return false;
             }
-            s.state.clone()
+            (s.state.clone(), s.active_kind.unwrap_or(SessionKind::Mochy))
         };
         let v = value.unwrap_or(0.0);
         if action == "volume" {
-            if !set_hybrid_volume(v) {
+            if !set_player_volume(active_kind, v) {
                 return false;
             }
             let next = {
@@ -637,10 +905,10 @@ mod win {
             return true;
         }
         com();
-        let Some(session) = Manager::RequestAsync()
+        let Some((_, session)) = Manager::RequestAsync()
             .and_then(|op| op.get())
             .ok()
-            .and_then(|m| find_session(&m))
+            .and_then(|m| find_best_session(&m))
         else {
             return false;
         };
@@ -695,342 +963,95 @@ mod win {
         }
         true
     }
-
-    // ── Arturo Music gateway client (authenticated artwork + SSE state) ──────
-
-    pub(super) mod arturo {
-        use super::*;
-        use futures_util::StreamExt;
-        use serde_json::Value;
-        use std::time::Duration;
-
-        #[derive(Clone, Debug)]
-        pub struct Creds {
-            pub server: String,
-            pub api_key: String,
-        }
-
-        #[derive(Clone, Debug, Default, PartialEq)]
-        pub struct ArturoTrack {
-            pub id: String,
-            pub title: String,
-            pub artist: String,
-            pub album: String,
-            pub duration_sec: f64,
-            pub artwork_url: Option<String>,
-        }
-
-        #[derive(Clone, Debug, Default, PartialEq)]
-        pub struct ArturoMusicState {
-            pub track: Option<ArturoTrack>,
-            pub position_ms: Option<f64>,
-            pub is_playing: bool,
-            pub shuffle: bool,
-            pub repeat: bool,
-        }
-
-        pub fn load_creds() -> Option<Creds> {
-            let local = std::env::var_os("LOCALAPPDATA")?;
-            let path = std::path::PathBuf::from(local)
-                .join("ytm-hybrid")
-                .join("arturo")
-                .join("credentials.json");
-            let raw = std::fs::read_to_string(path).ok()?;
-            let v: Value = serde_json::from_str(&raw).ok()?;
-            let server = v.get("server")?.as_str()?.trim().trim_end_matches('/').to_string();
-            let api_key = v.get("api_key")?.as_str()?.trim().to_string();
-            if server.is_empty() || api_key.is_empty() {
-                return None;
-            }
-            Some(Creds { server, api_key })
-        }
-
-        pub fn resolve_url(server: &str, raw: &str) -> String {
-            let trimmed = raw.trim();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                trimmed.to_string()
-            } else if trimmed.starts_with('/') {
-                format!("{}{}", server.trim_end_matches('/'), trimmed)
-            } else {
-                format!("{}/{}", server.trim_end_matches('/'), trimmed)
-            }
-        }
-
-        pub fn parse_state(v: &Value) -> Option<ArturoMusicState> {
-            if !v.is_object() {
-                return None;
-            }
-            let track = v.get("track").and_then(|t| {
-                let obj = t.as_object()?;
-                let title = obj.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                if title.is_empty() {
-                    return None;
-                }
-                let id = obj
-                    .get("videoId")
-                    .or_else(|| obj.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&title)
-                    .to_string();
-                let artist = obj
-                    .get("artists")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::trim))
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let album_obj = obj.get("album").and_then(Value::as_object);
-                let album = album_obj
-                    .and_then(|a| a.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let artwork_url = obj
-                    .get("artworkUrl")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        album_obj
-                            .and_then(|a| a.get("artworkUrl"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .map(str::to_string);
-                let duration_sec = obj
-                    .get("durationSec")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0)
-                    .max(0.0);
-                Some(ArturoTrack { id, title, artist, album, duration_sec, artwork_url })
-            });
-            let position_ms = v.get("positionMs").and_then(Value::as_f64);
-            let is_playing = v.get("isPlaying").and_then(Value::as_bool).unwrap_or(false);
-            let shuffle = v.get("shuffle").and_then(Value::as_bool).unwrap_or(false);
-            let repeat = v
-                .get("repeat")
-                .and_then(Value::as_str)
-                .is_some_and(|r| !r.eq_ignore_ascii_case("off") && !r.is_empty());
-            Some(ArturoMusicState { track, position_ms, is_playing, shuffle, repeat })
-        }
-
-        pub fn apply_remote_to_state(
-            state: &mut PlayerState,
-            remote: &ArturoMusicState,
-            installed: bool,
-            now: f64,
-        ) {
-            state.running = true;
-            state.installed = installed;
-            state.playing = remote.is_playing && remote.track.is_some();
-            state.shuffle = remote.shuffle;
-            state.repeat = remote.repeat;
-            state.anchor(remote.position_ms.unwrap_or(0.0) / 1000.0, now);
-            state.track = remote.track.as_ref().map(|t| Track {
-                id: format!("arturo:{}", t.id),
-                title: t.title.clone(),
-                artist: t.artist.clone(),
-                album: t.album.clone(),
-                duration: t.duration_sec,
-                art_url: t.artwork_url.clone().or_else(|| Some(format!("arturo:{}", t.id))),
-                object_path: String::new(),
-            });
-        }
-
-        fn http_client(timeout: Duration) -> Option<reqwest::Client> {
-            reqwest::Client::builder().timeout(timeout).build().ok()
-        }
-
-        async fn fetch_state(creds: &Creds) -> Option<ArturoMusicState> {
-            let client = http_client(Duration::from_secs(6))?;
-            let url = format!("{}/api/music/state", creds.server);
-            let resp = client
-                .get(&url)
-                .header("X-Arturo-Key", &creds.api_key)
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body: Value = resp.json().await.ok()?;
-            parse_state(&body)
-        }
-
-        async fn fetch_artwork_bytes(creds: &Creds, artwork_url: &str) -> Option<Vec<u8>> {
-            let client = http_client(Duration::from_secs(8))?;
-            let full = resolve_url(&creds.server, artwork_url);
-            let resp = client
-                .get(&full)
-                .header("X-Arturo-Key", &creds.api_key)
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let bytes = resp.bytes().await.ok()?;
-            if bytes.is_empty() || bytes.len() > ARTWORK_LIMIT {
-                return None;
-            }
-            Some(bytes.to_vec())
-        }
-
-        pub fn spawn_artwork_for_key(app: AppHandle, key: String, expected_title: String) {
-            if cached_artwork(&key).is_some() {
-                return;
-            }
-            {
-                let mut inflight = ART_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-                if !inflight.insert(key.clone()) {
-                    return;
-                }
-            }
-            tauri::async_runtime::spawn(async move {
-                let result = async {
-                    let creds = load_creds()?;
-                    // First try cached Arturo state if it matches or carries an artwork URL.
-                    let cached_url = ARTURO_STATE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .and_then(|st| st.track.as_ref())
-                        .filter(|t| {
-                            expected_title.is_empty()
-                                || t.title.eq_ignore_ascii_case(&expected_title)
-                                || key.starts_with("/api/music/artwork")
-                        })
-                        .and_then(|t| t.artwork_url.clone());
-
-                    let art_url = if key.starts_with("/api/music/artwork") {
-                        Some(key.clone())
-                    } else if let Some(u) = cached_url {
-                        Some(u)
-                    } else {
-                        let fresh = fetch_state(&creds).await?;
-                        {
-                            let mut latest = ARTURO_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                            *latest = Some(fresh.clone());
-                        }
-                        fresh.track.and_then(|t| {
-                            if expected_title.is_empty() || t.title.eq_ignore_ascii_case(&expected_title) {
-                                t.artwork_url
-                            } else {
-                                None
-                            }
-                        })
-                    }?;
-
-                    let bytes = fetch_artwork_bytes(&creds, &art_url).await?;
-                    data_url(&bytes)
-                }
-                .await;
-
-                {
-                    let mut inflight = ART_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-                    inflight.remove(&key);
-                }
-
-                if let Some(data) = result {
-                    store_and_emit_artwork(&app, key, data);
-                }
-            });
-        }
-
-        pub fn spawn_sse(app: AppHandle, generation: u64) {
-            tauri::async_runtime::spawn(async move {
-                let mut backoff = Duration::from_secs(3);
-                while current(generation) {
-                    let Some(creds) = load_creds() else {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        continue;
-                    };
-                    if let Some(snap) = fetch_state(&creds).await {
-                        on_arturo_update(&app, generation, snap);
-                    }
-                    let Ok(client) = reqwest::Client::builder().build() else {
-                        tokio::time::sleep(backoff).await;
-                        continue;
-                    };
-                    let url = format!("{}/api/music/events", creds.server);
-                    match client
-                        .get(&url)
-                        .header("X-Arturo-Key", &creds.api_key)
-                        .header("Accept", "text/event-stream")
-                        .send()
-                        .await
-                    {
-                        Ok(resp) if resp.status().is_success() => {
-                            backoff = Duration::from_secs(3);
-                            let mut stream = resp.bytes_stream();
-                            let mut buf = String::new();
-                            let mut current_event = String::new();
-                            while current(generation) {
-                                match stream.next().await {
-                                    Some(Ok(chunk)) => {
-                                        buf.push_str(&String::from_utf8_lossy(&chunk));
-                                        while let Some(pos) = buf.find('\n') {
-                                            let line = buf[..pos].trim_end_matches('\r').to_string();
-                                            buf.drain(..=pos);
-                                            if line.is_empty() {
-                                                current_event.clear();
-                                            } else if let Some(ev) = line.strip_prefix("event:") {
-                                                current_event = ev.trim().to_string();
-                                            } else if let Some(data) = line.strip_prefix("data:") {
-                                                if current_event.is_empty() || current_event == "state" {
-                                                    if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
-                                                        if let Some(st) = parse_state(&v) {
-                                                            on_arturo_update(&app, generation, st);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    _ => break,
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !current(generation) {
-                        break;
-                    }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                }
-            });
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_ytm_hybrid_app, is_ytm_hybrid_exe};
+    use super::{
+        classify_app, find_library_thumbnail, is_apc2_exe, is_mochy_exe, session_priority,
+        upscale_itunes_artwork, SessionKind,
+    };
 
     #[test]
-    fn recognises_only_ytm_hybrid_sessions() {
-        assert!(is_ytm_hybrid_app("YTMHybrid"));
-        assert!(is_ytm_hybrid_app("ytm-hybrid.exe"));
-        assert!(is_ytm_hybrid_app("YTM Hybrid"));
-        assert!(!is_ytm_hybrid_app("Spotify.exe"));
-        assert!(!is_ytm_hybrid_app("Chrome._crx_cinhimbnkkghhklpknlkffjgod"));
-        assert!(!is_ytm_hybrid_app("Brave._crx_cinhimbnkkghhklpknlkffjgod"));
-        assert!(!is_ytm_hybrid_app("YouTube Music"));
-        assert!(!is_ytm_hybrid_app("ytmdesktop"));
+    fn recognises_mochy_and_bluetooth_avrcp_sessions_only() {
+        assert_eq!(classify_app("Mochy.exe"), Some(SessionKind::Mochy));
+        assert_eq!(classify_app("Mochy"), Some(SessionKind::Mochy));
+        assert_eq!(
+            classify_app("12144NoahMeyer.AudioPlaybackConnector2_n1qskbqzt8f3p!App"),
+            Some(SessionKind::Bluetooth)
+        );
+        assert_eq!(classify_app("Windows.Bluetooth.Avrcp"), Some(SessionKind::Bluetooth));
+        assert_eq!(classify_app("Spotify.exe"), None);
+        assert_eq!(classify_app("ytm-hybrid.exe"), None);
+        assert_eq!(classify_app("Brave._crx_cinhimbnkkghhklpknlkffjgod"), None);
     }
 
     #[test]
-    fn recognises_only_ytm_hybrid_executable() {
-        assert!(is_ytm_hybrid_exe("ytm-hybrid.exe"));
-        assert!(is_ytm_hybrid_exe("YTM-HYBRID.EXE"));
-        assert!(!is_ytm_hybrid_exe("brave.exe"));
-        assert!(!is_ytm_hybrid_exe("ytmdesktop.exe"));
+    fn prioritizes_playing_sessions_and_mochy_over_bluetooth() {
+        assert!(
+            session_priority(SessionKind::Mochy, true)
+                > session_priority(SessionKind::Bluetooth, true)
+        );
+        assert!(
+            session_priority(SessionKind::Bluetooth, true)
+                > session_priority(SessionKind::Mochy, false)
+        );
+        assert!(
+            session_priority(SessionKind::Mochy, false)
+                > session_priority(SessionKind::Bluetooth, false)
+        );
+    }
+
+    #[test]
+    fn recognises_mochy_and_apc2_executables() {
+        assert!(is_mochy_exe("Mochy.exe"));
+        assert!(is_mochy_exe("mochy.exe"));
+        assert!(!is_mochy_exe("ytm-hybrid.exe"));
+        assert!(is_apc2_exe("AudioPlaybackConnector2.exe"));
+        assert!(!is_apc2_exe("brave.exe"));
+    }
+
+    #[test]
+    fn finds_thumbnails_in_mochy_library_queue_and_songs() {
+        let json = r#"{
+            "session": {
+                "queue": [
+                    {
+                        "id": "gmvYZwd8ulM",
+                        "title": "Permítame (feat. Yandel)",
+                        "artists": [{ "name": "Tony Dize" }],
+                        "thumbnail": "https://yt3.googleusercontent.com/queue-thumb"
+                    }
+                ]
+            },
+            "songs": {
+                "_YNv6JJsMV0": {
+                    "id": "_YNv6JJsMV0",
+                    "item": {
+                        "id": "_YNv6JJsMV0",
+                        "title": "nostalgia",
+                        "artists": [{ "name": "Øneheart" }],
+                        "thumbnail": "https://yt3.googleusercontent.com/song-thumb"
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            find_library_thumbnail(json, "Permítame", "Tony Dize").as_deref(),
+            Some("https://yt3.googleusercontent.com/queue-thumb")
+        );
+        assert_eq!(
+            find_library_thumbnail(json, "nostalgia", "Øneheart").as_deref(),
+            Some("https://yt3.googleusercontent.com/song-thumb")
+        );
+        assert_eq!(find_library_thumbnail(json, "Unknown Song", "Nobody"), None);
+    }
+
+    #[test]
+    fn upscales_itunes_artwork_urls() {
+        assert_eq!(
+            upscale_itunes_artwork("https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg"),
+            "https://is1-ssl.mzstatic.com/image/thumb/300x300bb.jpg"
+        );
     }
 }
