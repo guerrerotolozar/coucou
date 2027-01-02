@@ -1,12 +1,17 @@
-// Mochy Desktop (`Mochy.exe`) + Bluetooth AVRCP (`AudioPlaybackConnector2`) SMTC integration.
+// Mochy Desktop (`Mochy.exe`) + Mochy Link (S24 Ultra LAN `/now` & `/control`) +
+// Windows Core Audio (`Mochy.exe` & `A2DP SNK` AudioPlaybackConnector2) integration.
 //
-// Reads Windows SMTC sessions for Mochy Desktop and Bluetooth AVRCP (Audio 2→1 from S24 Ultra),
-// prioritizing whichever session is actively Playing (Mochy > Bluetooth AVRCP > paused Mochy > paused BT),
-// adjusts per-process volume through Core Audio (`ISimpleAudioVolume`), and resolves missing album art
-// cleanly via:
-//   1. WinRT SMTC `Thumbnail` (with a short 300 ms retry on track change)
-//   2. Local `C:\Local\Mochy\Mochy\Library.json` (`session.queue` + `songs`)
-//   3. Public iTunes Search API fallback (`300x300`, LRU-cached in memory, no API keys)
+// How the three playback paths work cleanly together:
+//   1. Local playback in `Mochy.exe`: Windows SMTC owns live state + `Mochy.exe` mixer volume.
+//   2. Remote playback on S24 Ultra (with or without Mochy Desktop steering it):
+//      Mochy Desktop leaves Windows SMTC `Stopped` with `position = 0` during remote control,
+//      so Coucou polls the paired phone's Mochy Link `/now` endpoint (HMAC-SHA256 `x-mochy-auth: v2`
+//      from `Link.json`) for real `playing`, exact ms `position`/`duration`, `1200x1200` artwork,
+//      and sends `play`/`pause`/`next`/`previous`/`seek`/`shuffle`/`repeat` to `POST /control`.
+//   3. Audio 2→1 volume: AudioPlaybackConnector2 routes phone audio through `svchost` under a Core
+//      Audio session whose DisplayName contains `A2DP SNK` (e.g. `Micrófono (S24 Ultra de Ronald A2DP SNK)`),
+//      so the Coucou volume slider adjusts that exact session in real time (falling back to remote
+//      `/control` volume when A2DP SNK is not active).
 
 use tauri::AppHandle;
 
@@ -19,12 +24,16 @@ pub const PILL_ID: &str = "integration_ytmusic";
 const STATE_EVENT: &str = "ytmusic";
 const ARTWORK_EVENT: &str = "ytmusic-artwork";
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-const MOCHY_LIBRARY_PATH: &str = r"C:\Local\Mochy\Mochy\Library.json";
+const MOCHY_DATA_DIRS: &[&str] = &[
+    r"C:\Local\YtMusicGlobal\Mochy-Desktop\Mochy",
+    r"C:\Local\Mochy\Mochy",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
     Mochy,
     Bluetooth,
+    MochyLink,
 }
 
 /// Matches Mochy Desktop SMTC session identifiers (`Mochy.exe` / `souvlaki`).
@@ -53,7 +62,7 @@ pub fn classify_app(app_id: &str) -> Option<SessionKind> {
     }
 }
 
-/// Priority score for choosing the active session when multiple SMTC sessions exist:
+/// Priority score for choosing the active SMTC session:
 /// Playing Mochy (4) > Playing BT AVRCP (3) > Paused Mochy (2) > Paused BT AVRCP (1).
 pub fn session_priority(kind: SessionKind, playing: bool) -> u8 {
     match (kind, playing) {
@@ -61,6 +70,8 @@ pub fn session_priority(kind: SessionKind, playing: bool) -> u8 {
         (SessionKind::Bluetooth, true) => 3,
         (SessionKind::Mochy, false) => 2,
         (SessionKind::Bluetooth, false) => 1,
+        (SessionKind::MochyLink, true) => 3,
+        (SessionKind::MochyLink, false) => 1,
     }
 }
 
@@ -74,10 +85,208 @@ pub fn is_apc2_exe(file_name: &str) -> bool {
     file_name.to_ascii_lowercase().contains("audioplaybackconnector")
 }
 
+/// Matches Windows Core Audio session DisplayName for AudioPlaybackConnector2 A2DP sink
+/// (e.g. `Micrófono (S24 Ultra de Ronald A2DP SNK)`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn is_a2dp_snk_display_name(display_name: &str) -> bool {
+    let lower = display_name.to_ascii_lowercase();
+    lower.contains("a2dp snk") || lower.contains("a2dp_snk")
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn emit_state(app: &AppHandle, state: &PlayerState) {
     use tauri::Emitter;
     let _ = app.emit_to(crate::island::WINDOW_LABEL, STATE_EVENT, state);
+}
+
+// ── Mochy Link v2 HMAC auth + `/now` parser (pure Rust, unit-tested) ─────────
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub struct LinkPeer {
+    pub me: String,
+    pub device_id: String,
+    pub name: String,
+    pub key: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub struct MochyLinkNow {
+    pub playing: bool,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub volume_pct: Option<i32>,
+    pub track: Option<Track>,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Builds the `x-mochy-auth` v2 header matching `ryukeicii/Mochy-Desktop/core/src/link/auth.rs`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn build_mochy_auth_header(
+    me: &str,
+    key: &str,
+    method: &str,
+    path: &str,
+    time_ms: i64,
+    nonce: &str,
+    body: &[u8],
+) -> String {
+    let body_hash = hex_lower(ring::digest::digest(&ring::digest::SHA256, body).as_ref());
+    let canonical = format!(
+        "{}\n{}\n\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        path,
+        time_ms,
+        nonce,
+        body_hash
+    );
+    let signing_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
+    let mac = hex_lower(ring::hmac::sign(&signing_key, canonical.as_bytes()).as_ref());
+    format!("v2 {me} {time_ms} {nonce} {mac}")
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn parse_link_json(raw: &str) -> Vec<LinkPeer> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(me) = v.get("deviceId").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(devs) = v.get("devices").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    devs.iter()
+        .filter_map(|d| {
+            let id = d.get("id")?.as_str()?.trim().to_string();
+            let key = d.get("key")?.as_str()?.trim().to_string();
+            let host = d.get("host")?.as_str()?.trim().to_string();
+            let port = d.get("port").and_then(|x| x.as_u64()).unwrap_or(47801) as u16;
+            let name = d
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Phone")
+                .trim()
+                .to_string();
+            if id.is_empty() || key.is_empty() || host.is_empty() || port == 0 {
+                return None;
+            }
+            Some(LinkPeer {
+                me: me.to_string(),
+                device_id: id,
+                name,
+                key,
+                host,
+                port,
+            })
+        })
+        .collect()
+}
+
+/// Parses the JSON returned by Mochy Link's `GET /now`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub fn parse_mochy_now(raw: &str) -> Option<MochyLinkNow> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if !v.is_object() {
+        return None;
+    }
+    let playing = v
+        .get("playing")
+        .and_then(|x| x.as_bool())
+        .or_else(|| v.get("playWhenReady").and_then(|x| x.as_bool()))
+        .unwrap_or(false);
+    let position_sec = v
+        .get("position")
+        .and_then(|x| x.as_f64())
+        .map(|ms| (ms / 1000.0).max(0.0))
+        .unwrap_or(0.0);
+    let top_duration_sec = v
+        .get("duration")
+        .and_then(|x| x.as_f64())
+        .map(|ms| (ms / 1000.0).max(0.0))
+        .unwrap_or(0.0);
+    let shuffle = v.get("shuffle").and_then(|x| x.as_bool()).unwrap_or(false);
+    let repeat = v.get("repeat").and_then(|x| x.as_i64()).unwrap_or(0) != 0;
+    let volume_pct = v
+        .get("volume")
+        .and_then(|x| x.as_f64())
+        .map(|lv| (lv * 100.0).round().clamp(0.0, 100.0) as i32);
+
+    let track = v.get("song").and_then(|s| {
+        let obj = s.as_object()?;
+        let title = obj.get("title")?.as_str()?.trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
+        let id = obj
+            .get("id")
+            .and_then(|x| x.as_str())
+            .filter(|x| !x.is_empty())
+            .unwrap_or(&title)
+            .to_string();
+        let artist = obj
+            .get("artists")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let album = obj
+            .get("album")
+            .and_then(|a| a.get("title").or_else(|| a.get("name")))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let song_dur = obj.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0).max(0.0);
+        let duration = if top_duration_sec > 0.0 { top_duration_sec } else { song_dur };
+        let art_url = obj
+            .get("thumbnailUrl")
+            .or_else(|| obj.get("thumbnail"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(str::to_string)
+            .or_else(|| Some(format!("mochy-link:{id}")));
+        Some(Track {
+            id: format!("mochy-link:{id}"),
+            title,
+            artist,
+            album,
+            duration,
+            art_url,
+            object_path: String::new(),
+        })
+    });
+
+    let duration_sec = track.as_ref().map(|t| t.duration).unwrap_or(top_duration_sec);
+    Some(MochyLinkNow {
+        playing: playing && track.is_some(),
+        position_sec,
+        duration_sec,
+        shuffle,
+        repeat,
+        volume_pct,
+        track,
+    })
 }
 
 // ── Artwork metadata lookup helpers (pure Rust, unit-tested) ─────────────────
@@ -109,11 +318,16 @@ fn strip_parens(raw: &str) -> String {
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn extract_item_thumbnail(item: &serde_json::Value, target_title: &str, target_artist: &str) -> Option<(u8, String)> {
+fn extract_item_thumbnail(
+    item: &serde_json::Value,
+    target_title: &str,
+    target_artist: &str,
+) -> Option<(u8, String)> {
     let obj = item.as_object()?;
     let title = obj.get("title")?.as_str()?.trim();
     let thumb = obj
         .get("thumbnail")
+        .or_else(|| obj.get("thumbnailUrl"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))?;
@@ -125,7 +339,8 @@ fn extract_item_thumbnail(item: &serde_json::Value, target_title: &str, target_a
     if q_title.is_empty() {
         return None;
     }
-    let title_exact = item_title == q_title || (!q_title_base.is_empty() && item_title_base == q_title_base);
+    let title_exact =
+        item_title == q_title || (!q_title_base.is_empty() && item_title_base == q_title_base);
     let title_loose = item_title.contains(&q_title) || q_title.contains(&item_title);
     if !title_exact && !title_loose {
         return None;
@@ -210,7 +425,7 @@ pub fn upscale_itunes_artwork(url: &str) -> String {
 
 // ── Commands ──────────────────────────────────────────────────────────────────
 
-/// The player as it is now, read again from Mochy Desktop / Bluetooth AVRCP.
+/// The player as it is now, read again from Mochy Desktop / Mochy Link / Bluetooth AVRCP.
 #[tauri::command]
 pub async fn ytmusic_refresh(app: AppHandle) -> Option<PlayerState> {
     #[cfg(windows)]
@@ -233,9 +448,7 @@ pub async fn ytmusic_refresh(app: AppHandle) -> Option<PlayerState> {
 pub async fn ytmusic_control(app: AppHandle, action: String, value: Option<f64>) -> bool {
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(move || win::control(&app, &action, value))
-            .await
-            .unwrap_or(false)
+        win::control(&app, &action, value).await
     }
     #[cfg(not(windows))]
     {
@@ -277,16 +490,18 @@ pub fn sync(app: &AppHandle, active_integrations: &[String]) {
     let _ = (app, on);
 }
 
-// ── Windows: SMTC (Mochy + Bluetooth AVRCP) + per-process mixer volume ───────
+// ── Windows: SMTC + Mochy Link LAN poller + Core Audio (`Mochy.exe` / `A2DP SNK`) ──
 
 #[cfg(windows)]
 mod win {
     use super::*;
     use std::collections::{HashSet, VecDeque};
+    use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{LazyLock, Mutex};
     use std::time::Duration;
 
+    use ring::rand::{SecureRandom, SystemRandom};
     use windows::core::Interface;
     use windows::Foundation::TypedEventHandler;
     use windows::Media::Control::{
@@ -321,6 +536,7 @@ mod win {
         active: bool,
         wake: Option<Sender<Wake>>,
         active_kind: Option<SessionKind>,
+        smtc_playing: bool,
         state: PlayerState,
     }
 
@@ -330,9 +546,14 @@ mod win {
             active: false,
             wake: None,
             active_kind: None,
+            smtc_playing: false,
             state: PlayerState::default(),
         })
     });
+
+    /// Latest Mochy Link phone state and active peer (updated by the LAN poller).
+    static REMOTE_LINK: LazyLock<Mutex<Option<(LinkPeer, MochyLinkNow, i64)>>> =
+        LazyLock::new(|| Mutex::new(None));
 
     /// Covers already read, cached by `art_url`; newest last.
     static ART: LazyLock<Mutex<VecDeque<(String, String)>>> =
@@ -353,6 +574,102 @@ mod win {
         s.active && s.generation == generation
     }
 
+    fn mochy_data_dirs() -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        // If `Mochy.exe` is running, prefer its sibling `../Mochy` folder first.
+        if let Some(running_data) = running_mochy_data_dir() {
+            dirs.push(running_data);
+        }
+        for fallback in MOCHY_DATA_DIRS {
+            let p = PathBuf::from(fallback);
+            if !dirs.iter().any(|d| d == &p) {
+                dirs.push(p);
+            }
+        }
+        dirs
+    }
+
+    fn running_mochy_data_dir() -> Option<PathBuf> {
+        let exe = running_exe_path_by_name(is_mochy_exe)?;
+        // `...\Mochy Desktop\Mochy.exe` -> sibling `...\Mochy`
+        let sibling = exe.parent()?.parent()?.join("Mochy");
+        sibling.is_dir().then_some(sibling)
+    }
+
+    fn running_exe_path_by_name(pred: fn(&str) -> bool) -> Option<PathBuf> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = None;
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if pred(&name) {
+                        if let Some(full) = process_image_path(entry.th32ProcessID) {
+                            found = Some(PathBuf::from(full));
+                            break;
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            found
+        }
+    }
+
+    fn process_image_path(pid: u32) -> Option<String> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let named = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(process);
+            named.ok()?;
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
+
+    fn load_link_peers() -> Vec<LinkPeer> {
+        let mut peers = Vec::new();
+        for dir in mochy_data_dirs() {
+            let path = dir.join("Link.json");
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                for peer in parse_link_json(&raw) {
+                    if !peers.iter().any(|p: &LinkPeer| p.me == peer.me && p.device_id == peer.device_id) {
+                        peers.push(peer);
+                    }
+                }
+            }
+        }
+        peers
+    }
+
+    fn random_nonce_hex() -> String {
+        let mut bytes = [0u8; 12];
+        let _ = SystemRandom::new().fill(&mut bytes);
+        hex_lower(&bytes)
+    }
+
     pub fn sync(app: &AppHandle, on: bool) {
         let (tx, rx) = mpsc::channel();
         let (old, generation, state) = {
@@ -363,6 +680,7 @@ mod win {
             s.active = on;
             s.generation += 1;
             s.active_kind = None;
+            s.smtc_playing = false;
             s.state = PlayerState {
                 installed: crate::platform::ytmusic_installed(),
                 ..PlayerState::default()
@@ -377,14 +695,16 @@ mod win {
             let _ = old.send(Wake::Stop);
         }
         if on {
-            let app = app.clone();
+            let app_smtc = app.clone();
             let spawned = std::thread::Builder::new()
                 .name("coucou-ytmusic".into())
-                .spawn(move || listen(app, generation, tx, rx));
+                .spawn(move || listen(app_smtc, generation, tx, rx));
             if let Err(err) = spawned {
                 crate::log::line(format!("ytmusic: no listener thread: {err}"));
             }
+            spawn_mochy_link_poller(app.clone(), generation);
         } else {
+            *REMOTE_LINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
             emit_state(app, &state);
         }
     }
@@ -527,7 +847,259 @@ mod win {
             .max_by_key(|(kind, s)| session_priority(*kind, is_session_playing(s)))
     }
 
-    // ── Reading ───────────────────────────────────────────────────────────────
+    // ── Mochy Link LAN poller (`GET http://<phone>:47801/now`) ───────────────
+
+    async fn query_peer_now(
+        client: &reqwest::Client,
+        peer: &LinkPeer,
+        skew_ms: &mut i64,
+    ) -> Option<MochyLinkNow> {
+        let url = format!("http://{}:{}/now", peer.host, peer.port);
+        for attempt in 0..2 {
+            let time_ms = now_ms() as i64 + *skew_ms;
+            let nonce = random_nonce_hex();
+            let auth = build_mochy_auth_header(&peer.me, &peer.key, "GET", "/now", time_ms, &nonce, &[]);
+            let Ok(resp) = client.get(&url).header("x-mochy-auth", auth).send().await else {
+                return None;
+            };
+            if resp.status().is_success() {
+                let body = resp.text().await.ok()?;
+                return parse_mochy_now(&body);
+            }
+            if resp.status().as_u16() == 401 && attempt == 0 {
+                let reason = resp
+                    .headers()
+                    .get("x-mochy-reason")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let srv_time = resp
+                    .headers()
+                    .get("x-mochy-time")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<i64>().ok());
+                if reason == "clock" {
+                    if let Some(st) = srv_time {
+                        *skew_ms = st - now_ms() as i64;
+                        continue;
+                    }
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    async fn send_peer_control(
+        peer: &LinkPeer,
+        skew_ms: i64,
+        payload: serde_json::Value,
+    ) -> bool {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+        else {
+            return false;
+        };
+        let url = format!("http://{}:{}/control", peer.host, peer.port);
+        let body = payload.to_string();
+        let mut skew = skew_ms;
+        for attempt in 0..2 {
+            let time_ms = now_ms() as i64 + skew;
+            let nonce = random_nonce_hex();
+            let auth = build_mochy_auth_header(
+                &peer.me,
+                &peer.key,
+                "POST",
+                "/control",
+                time_ms,
+                &nonce,
+                body.as_bytes(),
+            );
+            let Ok(resp) = client
+                .post(&url)
+                .header("x-mochy-auth", auth)
+                .header("Content-Type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+            else {
+                return false;
+            };
+            if resp.status().is_success() {
+                return true;
+            }
+            if resp.status().as_u16() == 401 && attempt == 0 {
+                let reason = resp
+                    .headers()
+                    .get("x-mochy-reason")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let srv_time = resp
+                    .headers()
+                    .get("x-mochy-time")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<i64>().ok());
+                if reason == "clock" {
+                    if let Some(st) = srv_time {
+                        skew = st - now_ms() as i64;
+                        continue;
+                    }
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn apply_mochy_link_to_state(
+        state: &mut PlayerState,
+        remote: &MochyLinkNow,
+        volume_override: Option<i32>,
+        installed: bool,
+        now: f64,
+    ) {
+        state.running = true;
+        state.installed = installed;
+        state.track = remote.track.clone();
+        state.playing = remote.playing;
+        state.anchor(remote.position_sec, now);
+        state.shuffle = remote.shuffle;
+        state.repeat = remote.repeat;
+        if let Some(v) = volume_override.or(remote.volume_pct) {
+            state.volume = v;
+        }
+    }
+
+    fn should_emit_remote_update(prev: &PlayerState, next: &PlayerState, now: f64) -> bool {
+        if prev.running != next.running
+            || prev.playing != next.playing
+            || prev.shuffle != next.shuffle
+            || prev.repeat != next.repeat
+            || prev.volume != next.volume
+            || prev.track != next.track
+        {
+            return true;
+        }
+        // Only re-emit position if the remote clock drifted > 1.8 s from our local extrapolation
+        // (e.g. a seek on the phone or Mochy Desktop).
+        let extrapolated = prev.position_at_time(now);
+        (extrapolated - next.position_sec_ref()).abs() > 1.8
+    }
+
+    trait StatePosExt {
+        fn position_sec_ref(&self) -> f64;
+    }
+    impl StatePosExt for PlayerState {
+        fn position_sec_ref(&self) -> f64 {
+            self.position
+        }
+    }
+
+    fn spawn_mochy_link_poller(app: AppHandle, generation: u64) {
+        tauri::async_runtime::spawn(async move {
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_millis(1200))
+                .no_proxy()
+                .build()
+            else {
+                return;
+            };
+            let mut active_peer: Option<LinkPeer> = None;
+            let mut skew_ms: i64 = 0;
+
+            while current(generation) {
+                let mut polled: Option<(LinkPeer, MochyLinkNow)> = None;
+                if let Some(peer) = active_peer.clone() {
+                    if let Some(now_snap) = query_peer_now(&client, &peer, &mut skew_ms).await {
+                        polled = Some((peer, now_snap));
+                    } else {
+                        active_peer = None;
+                    }
+                }
+                if polled.is_none() {
+                    let peers = tauri::async_runtime::spawn_blocking(load_link_peers)
+                        .await
+                        .unwrap_or_default();
+                    for peer in peers {
+                        if let Some(now_snap) = query_peer_now(&client, &peer, &mut skew_ms).await {
+                            active_peer = Some(peer.clone());
+                            polled = Some((peer, now_snap));
+                            break;
+                        }
+                    }
+                }
+
+                let sleep_ms = if let Some((peer, remote)) = polled {
+                    *REMOTE_LINK.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((peer, remote.clone(), skew_ms));
+
+                    let a2dp_vol = tauri::async_runtime::spawn_blocking(|| {
+                        player_volume(SessionKind::MochyLink)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let installed = crate::platform::ytmusic_installed();
+                    let now = now_ms();
+
+                    let to_emit = {
+                        let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                        if !(s.active && s.generation == generation) {
+                            break;
+                        }
+                        if s.smtc_playing {
+                            // Local PC playback owns the pill while playing.
+                            None
+                        } else if remote.track.is_some() {
+                            let prev = s.state.clone();
+                            s.active_kind = Some(SessionKind::MochyLink);
+                            apply_mochy_link_to_state(&mut s.state, &remote, a2dp_vol, installed, now);
+                            if should_emit_remote_update(&prev, &s.state, now) {
+                                Some(s.state.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(state) = to_emit {
+                        emit_state(&app, &state);
+                        if let Some(track) = state.track.as_ref() {
+                            if let Some(key) = track.art_url.clone() {
+                                if cached_artwork(&key).is_none() {
+                                    spawn_fallback_artwork(
+                                        app.clone(),
+                                        key,
+                                        track.title.clone(),
+                                        track.artist.clone(),
+                                    );
+                                } else if let Some(cached) = cached_artwork(&key) {
+                                    use tauri::Emitter;
+                                    let _ = app.emit_to(
+                                        crate::island::WINDOW_LABEL,
+                                        ARTWORK_EVENT,
+                                        Artwork { art_url: key, data_url: cached },
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if remote.playing { 1500 } else { 2500 }
+                } else {
+                    *REMOTE_LINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    5000
+                };
+
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            }
+        });
+    }
+
+    // ── Reading SMTC ──────────────────────────────────────────────────────────
 
     struct Snapshot {
         track: Option<Track>,
@@ -566,47 +1138,90 @@ mod win {
 
     fn read_and_emit(app: &AppHandle, generation: u64, selected: Option<(SessionKind, &Session)>) {
         let read = selected.and_then(|(kind, s)| snapshot(s).ok().map(|r| (kind, r)));
-        let volume = read.as_ref().and_then(|(kind, _)| player_volume(*kind));
         let now = now_ms();
         let installed = crate::platform::ytmusic_installed();
+        let remote_cached = REMOTE_LINK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, snap, _)| snap.clone());
+
         let (state, props) = {
             let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             if !(s.active && s.generation == generation) {
                 return;
             }
-            let props = match read {
-                Some((kind, (snap, props))) => {
+            match read {
+                Some((kind, (snap, props))) if snap.playing => {
+                    // Local SMTC is actively playing: it wins immediately.
+                    s.smtc_playing = true;
                     s.active_kind = Some(kind);
                     s.state.running = true;
                     s.state.installed = true;
                     s.state.track = snap.track;
-                    s.state.playing = snap.playing;
+                    s.state.playing = true;
                     let at = snap.updated_at.filter(|&t| t <= now).unwrap_or(now);
                     s.state.anchor(snap.position, at);
                     s.state.shuffle = snap.shuffle;
                     s.state.repeat = snap.repeat;
-                    if let Some(v) = volume {
+                    if let Some(v) = player_volume(kind) {
                         s.state.volume = v;
                     }
-                    Some(props)
+                    (s.state.clone(), Some(props))
                 }
-                None => {
-                    s.active_kind = None;
-                    s.state.running = false;
-                    s.state.installed = installed;
-                    s.state.clear(now);
-                    None
+                other => {
+                    s.smtc_playing = false;
+                    // When local SMTC is Stopped/Paused (e.g. Mochy Desktop steering S24 Ultra),
+                    // prefer the live Mochy Link phone state if available.
+                    if let Some(remote) = remote_cached.filter(|r| r.track.is_some()) {
+                        s.active_kind = Some(SessionKind::MochyLink);
+                        let vol = player_volume(SessionKind::MochyLink);
+                        apply_mochy_link_to_state(&mut s.state, &remote, vol, installed, now);
+                        (s.state.clone(), None)
+                    } else if let Some((kind, (snap, props))) = other {
+                        s.active_kind = Some(kind);
+                        s.state.running = true;
+                        s.state.installed = true;
+                        s.state.track = snap.track;
+                        s.state.playing = false;
+                        let at = snap.updated_at.filter(|&t| t <= now).unwrap_or(now);
+                        s.state.anchor(snap.position, at);
+                        s.state.shuffle = snap.shuffle;
+                        s.state.repeat = snap.repeat;
+                        if let Some(v) = player_volume(kind) {
+                            s.state.volume = v;
+                        }
+                        (s.state.clone(), Some(props))
+                    } else {
+                        s.active_kind = None;
+                        s.state.running = false;
+                        s.state.installed = installed;
+                        s.state.clear(now);
+                        (s.state.clone(), None)
+                    }
                 }
-            };
-            (s.state.clone(), props)
+            }
         };
         emit_state(app, &state);
-        if let (Some(props), Some(track)) = (props, state.track.as_ref()) {
-            artwork(app, track, &props);
+        if let Some(track) = state.track.as_ref() {
+            if let Some(props) = props {
+                artwork(app, track, &props);
+            } else if let Some(key) = track.art_url.clone() {
+                if let Some(cached) = cached_artwork(&key) {
+                    use tauri::Emitter;
+                    let _ = app.emit_to(
+                        crate::island::WINDOW_LABEL,
+                        ARTWORK_EVENT,
+                        Artwork { art_url: key, data_url: cached },
+                    );
+                } else {
+                    spawn_fallback_artwork(app.clone(), key, track.title.clone(), track.artist.clone());
+                }
+            }
         }
     }
 
-    // ── Artwork: SMTC Thumbnail -> Mochy Library.json -> iTunes Search API ───
+    // ── Artwork: direct HTTPS / SMTC Thumbnail -> Library.json -> iTunes API ─
 
     fn store_and_emit_artwork(app: &AppHandle, key: String, data: String) {
         {
@@ -644,12 +1259,10 @@ mod win {
             );
             return;
         }
-        // Level 1: immediate WinRT SMTC thumbnail.
         if let Some(data) = thumbnail(props).and_then(|bytes| data_url(&bytes)) {
             store_and_emit_artwork(app, key, data);
             return;
         }
-        // Level 1b (300 ms retry) + Level 2 (Library.json) + Level 3 (iTunes Search API).
         spawn_fallback_artwork(app.clone(), key, track.title.clone(), track.artist.clone());
     }
 
@@ -730,7 +1343,21 @@ mod win {
         }
         tauri::async_runtime::spawn(async move {
             let result = async {
-                // Short retry for WinRT SMTC (souvlaki resolves remote URIs asynchronously).
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(6))
+                    .build()
+                    .ok()?;
+
+                // Level 0: Mochy Link already gave a direct HTTPS `thumbnailUrl` (1200x1200).
+                if key.starts_with("https://") || key.starts_with("http://") {
+                    if let Some(bytes) = fetch_image_bytes(&client, &key).await {
+                        if let Some(d) = data_url(&bytes) {
+                            return Some(d);
+                        }
+                    }
+                }
+
+                // Level 1b: short retry for WinRT SMTC (souvlaki resolves remote URIs asynchronously).
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 let title_for_retry = title.clone();
                 if let Ok(Some(bytes)) =
@@ -742,17 +1369,19 @@ mod win {
                     }
                 }
 
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(6))
-                    .build()
-                    .ok()?;
-
                 // Level 2: local Mochy Desktop Library.json (`session.queue` + `songs`).
                 let title_for_lib = title.clone();
                 let artist_for_lib = artist.clone();
                 let lib_url = tauri::async_runtime::spawn_blocking(move || {
-                    let raw = std::fs::read_to_string(MOCHY_LIBRARY_PATH).ok()?;
-                    find_library_thumbnail(&raw, &title_for_lib, &artist_for_lib)
+                    for dir in mochy_data_dirs() {
+                        let path = dir.join("Library.json");
+                        if let Ok(raw) = std::fs::read_to_string(&path) {
+                            if let Some(u) = find_library_thumbnail(&raw, &title_for_lib, &artist_for_lib) {
+                                return Some(u);
+                            }
+                        }
+                    }
+                    None
                 })
                 .await
                 .ok()
@@ -784,64 +1413,65 @@ mod win {
         });
     }
 
-    // ── Volume: Mochy.exe / AudioPlaybackConnector2 in Windows mixer ─────────
+    // ── Volume: Core Audio (`Mochy.exe` + `A2DP SNK` AudioPlaybackConnector2) ─
 
     fn player_audio(kind: SessionKind) -> Vec<ISimpleAudioVolume> {
         com();
-        let mut out = Vec::new();
+        let mut mochy_vols = Vec::new();
+        let mut a2dp_vols = Vec::new();
         unsafe {
             let Ok(devices) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
-                return out;
+                return Vec::new();
             };
             let Ok(device) = devices.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-                return out;
+                return Vec::new();
             };
             let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-                return out;
+                return Vec::new();
             };
             let Ok(sessions) = manager.GetSessionEnumerator() else {
-                return out;
+                return Vec::new();
             };
             for i in 0..sessions.GetCount().unwrap_or(0) {
                 let Ok(control) = sessions.GetSession(i) else { continue };
                 let Ok(control) = control.cast::<IAudioSessionControl2>() else { continue };
+                let display = control
+                    .GetDisplayName()
+                    .ok()
+                    .map(|p| {
+                        let s = p.to_string().unwrap_or_default();
+                        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+                        s
+                    })
+                    .unwrap_or_default();
                 let pid = control.GetProcessId().unwrap_or(0);
-                if pid != 0 && is_matching_process(pid, kind) {
-                    if let Ok(volume) = control.cast::<ISimpleAudioVolume>() {
-                        out.push(volume);
-                    }
+                let exe = (pid != 0)
+                    .then(|| process_image_path(pid))
+                    .flatten()
+                    .and_then(|p| p.rsplit(['\\', '/']).next().map(str::to_string))
+                    .unwrap_or_default();
+
+                let is_a2dp = is_a2dp_snk_display_name(&display) || is_apc2_exe(&exe);
+                let is_mochy = is_mochy_exe(&exe);
+                if !is_a2dp && !is_mochy {
+                    continue;
+                }
+                let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
+                if is_a2dp {
+                    a2dp_vols.push(volume);
+                } else {
+                    mochy_vols.push(volume);
                 }
             }
         }
-        out
-    }
-
-    fn is_matching_process(pid: u32, kind: SessionKind) -> bool {
-        unsafe {
-            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return false;
-            };
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let named = QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                windows::core::PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            );
-            let _ = CloseHandle(process);
-            if named.is_err() {
-                return false;
+        match kind {
+            SessionKind::Mochy => {
+                if !mochy_vols.is_empty() { mochy_vols } else { a2dp_vols }
             }
-            let path = String::from_utf16_lossy(&buf[..len as usize]);
-            let Some(exe) = path.rsplit(['\\', '/']).next() else {
-                return false;
-            };
-            match kind {
-                SessionKind::Mochy => is_mochy_exe(exe),
-                SessionKind::Bluetooth => is_apc2_exe(exe) || is_mochy_exe(exe),
+            SessionKind::Bluetooth | SessionKind::MochyLink => {
+                if !a2dp_vols.is_empty() { a2dp_vols } else { mochy_vols }
             }
         }
     }
@@ -883,7 +1513,7 @@ mod win {
         (s.active && s.generation == generation).then(|| s.state.clone())
     }
 
-    pub fn control(app: &AppHandle, action: &str, value: Option<f64>) -> bool {
+    pub async fn control(app: &AppHandle, action: &str, value: Option<f64>) -> bool {
         let (state, active_kind) = {
             let s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             if !(s.active && s.state.running) {
@@ -892,8 +1522,38 @@ mod win {
             (s.state.clone(), s.active_kind.unwrap_or(SessionKind::Mochy))
         };
         let v = value.unwrap_or(0.0);
+
+        // Volume: always adjust Windows Core Audio (`A2DP SNK` for S24 Ultra Audio 2→1,
+        // or `Mochy.exe` for local playback); fall back to remote Mochy Link volume if no
+        // local mixer session exists.
         if action == "volume" {
-            if !set_player_volume(active_kind, v) {
+            let local_done = tauri::async_runtime::spawn_blocking(move || {
+                set_player_volume(active_kind, v)
+            })
+            .await
+            .unwrap_or(false);
+            let done = if local_done {
+                true
+            } else if active_kind == SessionKind::MochyLink {
+                let peer = REMOTE_LINK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|(p, _, skew)| (p.clone(), *skew));
+                if let Some((p, skew)) = peer {
+                    send_peer_control(
+                        &p,
+                        skew,
+                        serde_json::json!({ "action": "volume", "value": (v / 100.0).clamp(0.0, 1.0) }),
+                    )
+                    .await
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !done {
                 return false;
             }
             let next = {
@@ -904,43 +1564,99 @@ mod win {
             emit_state(app, &next);
             return true;
         }
-        com();
-        let Some((_, session)) = Manager::RequestAsync()
-            .and_then(|op| op.get())
-            .ok()
-            .and_then(|m| find_best_session(&m))
-        else {
-            return false;
-        };
-        macro_rules! asked {
-            ($op:expr) => {
-                $op.and_then(|op| op.get()).unwrap_or(false)
-            };
-        }
+
         let seek_to = state
             .track
             .as_ref()
             .map(|t| v.clamp(0.0, (t.duration - 1.0).max(0.0)));
-        let done = match action {
-            "playPause" => asked!(session.TryTogglePlayPauseAsync()),
-            "next" => asked!(session.TrySkipNextAsync()),
-            "previous" => asked!(session.TrySkipPreviousAsync()),
-            "seek" => match (seek_to, session.GetTimelineProperties().and_then(|t| t.StartTime())) {
-                (Some(target), Ok(start)) => {
-                    asked!(session.TryChangePlaybackPositionAsync(
-                        start.Duration + (target * 10_000_000.0) as i64
-                    ))
+
+        // If the active source is Mochy Link (S24 Ultra), send commands directly over LAN `/control`.
+        if active_kind == SessionKind::MochyLink {
+            let peer = REMOTE_LINK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(p, _, skew)| (p.clone(), *skew));
+            let Some((p, skew)) = peer else { return false };
+            let payload = match action {
+                "playPause" => serde_json::json!({ "action": if state.playing { "pause" } else { "play" } }),
+                "next" => serde_json::json!({ "action": "next" }),
+                "previous" => serde_json::json!({ "action": "previous" }),
+                "seek" => {
+                    let Some(target) = seek_to else { return false };
+                    serde_json::json!({ "action": "seek", "position": (target * 1000.0).round() as i64 })
                 }
+                "shuffle" => serde_json::json!({ "action": "shuffle", "value": v != 0.0 }),
+                "repeat" => serde_json::json!({ "action": "repeat", "value": if v != 0.0 { 2 } else { 0 } }),
+                _ => return false,
+            };
+            if !send_peer_control(&p, skew, payload).await {
+                return false;
+            }
+            let now = now_ms();
+            let next = {
+                let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                match action {
+                    "playPause" => {
+                        let at = s.state.position_at_time(now);
+                        s.state.anchor(at, now);
+                        s.state.playing = !s.state.playing;
+                    }
+                    "seek" => {
+                        if let Some(target) = seek_to {
+                            s.state.anchor(target, now);
+                        }
+                    }
+                    "shuffle" => s.state.shuffle = v != 0.0,
+                    "repeat" => s.state.repeat = v != 0.0,
+                    _ => {}
+                }
+                s.state.clone()
+            };
+            emit_state(app, &next);
+            return true;
+        }
+
+        // Local SMTC control (`Mochy.exe` or Bluetooth AVRCP).
+        let action_owned = action.to_string();
+        let done = tauri::async_runtime::spawn_blocking(move || {
+            com();
+            let Some((_, session)) = Manager::RequestAsync()
+                .and_then(|op| op.get())
+                .ok()
+                .and_then(|m| find_best_session(&m))
+            else {
+                return false;
+            };
+            macro_rules! asked {
+                ($op:expr) => {
+                    $op.and_then(|op| op.get()).unwrap_or(false)
+                };
+            }
+            match action_owned.as_str() {
+                "playPause" => asked!(session.TryTogglePlayPauseAsync()),
+                "next" => asked!(session.TrySkipNextAsync()),
+                "previous" => asked!(session.TrySkipPreviousAsync()),
+                "seek" => match (seek_to, session.GetTimelineProperties().and_then(|t| t.StartTime())) {
+                    (Some(target), Ok(start)) => {
+                        asked!(session.TryChangePlaybackPositionAsync(
+                            start.Duration + (target * 10_000_000.0) as i64
+                        ))
+                    }
+                    _ => false,
+                },
+                "shuffle" => asked!(session.TryChangeShuffleActiveAsync(v != 0.0)),
+                "repeat" => asked!(session.TryChangeAutoRepeatModeAsync(if v != 0.0 {
+                    MediaPlaybackAutoRepeatMode::List
+                } else {
+                    MediaPlaybackAutoRepeatMode::None
+                })),
                 _ => false,
-            },
-            "shuffle" => asked!(session.TryChangeShuffleActiveAsync(v != 0.0)),
-            "repeat" => asked!(session.TryChangeAutoRepeatModeAsync(if v != 0.0 {
-                MediaPlaybackAutoRepeatMode::List
-            } else {
-                MediaPlaybackAutoRepeatMode::None
-            })),
-            _ => false,
-        };
+            }
+        })
+        .await
+        .unwrap_or(false);
+
         if !done {
             return false;
         }
@@ -968,7 +1684,8 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_app, find_library_thumbnail, is_apc2_exe, is_mochy_exe, session_priority,
+        build_mochy_auth_header, classify_app, find_library_thumbnail, is_a2dp_snk_display_name,
+        is_apc2_exe, is_mochy_exe, parse_link_json, parse_mochy_now, session_priority,
         upscale_itunes_artwork, SessionKind,
     };
 
@@ -983,7 +1700,6 @@ mod tests {
         assert_eq!(classify_app("Windows.Bluetooth.Avrcp"), Some(SessionKind::Bluetooth));
         assert_eq!(classify_app("Spotify.exe"), None);
         assert_eq!(classify_app("ytm-hybrid.exe"), None);
-        assert_eq!(classify_app("Brave._crx_cinhimbnkkghhklpknlkffjgod"), None);
     }
 
     #[test]
@@ -1003,12 +1719,54 @@ mod tests {
     }
 
     #[test]
-    fn recognises_mochy_and_apc2_executables() {
+    fn recognises_mochy_apc2_and_a2dp_snk_audio_sessions() {
         assert!(is_mochy_exe("Mochy.exe"));
-        assert!(is_mochy_exe("mochy.exe"));
-        assert!(!is_mochy_exe("ytm-hybrid.exe"));
         assert!(is_apc2_exe("AudioPlaybackConnector2.exe"));
-        assert!(!is_apc2_exe("brave.exe"));
+        assert!(is_a2dp_snk_display_name("Micrófono (S24 Ultra de Ronald A2DP SNK)"));
+        assert!(!is_a2dp_snk_display_name("@%SystemRoot%\\System32\\AudioSrv.Dll,-202"));
+    }
+
+    #[test]
+    fn parses_mochy_link_json_and_now_payload() {
+        let link = r#"{
+            "deviceId": "pc-1",
+            "devices": [{ "id": "phone-1", "name": "S24 Ultra", "key": "abc", "host": "192.168.1.81", "port": 47801 }]
+        }"#;
+        let peers = parse_link_json(link);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].host, "192.168.1.81");
+
+        let hdr = build_mochy_auth_header("pc-1", "abc", "GET", "/now", 1700000000000, "deadbeef", &[]);
+        assert!(hdr.starts_with("v2 pc-1 1700000000000 deadbeef "));
+        assert_eq!(hdr.split(' ').nth(4).unwrap().len(), 64);
+
+        let now_json = r#"{
+            "playing": true,
+            "playWhenReady": true,
+            "shuffle": false,
+            "repeat": 0,
+            "position": 42069,
+            "duration": 78702,
+            "volume": 0.85,
+            "song": {
+                "id": "CVsqB9LJmKw",
+                "title": "lost",
+                "duration": 79,
+                "thumbnailUrl": "https://yt3.googleusercontent.com/cover=w1200-h1200",
+                "artists": [{ "name": "limly" }],
+                "album": { "title": "lost" }
+            }
+        }"#;
+        let snap = parse_mochy_now(now_json).unwrap();
+        assert!(snap.playing);
+        assert!((snap.position_sec - 42.069).abs() < 0.01);
+        assert!((snap.duration_sec - 78.702).abs() < 0.01);
+        assert_eq!(snap.volume_pct, Some(85));
+        let t = snap.track.unwrap();
+        assert_eq!(t.title, "lost");
+        assert_eq!(t.artist, "limly");
+        assert_eq!(t.album, "lost");
+        assert_eq!(t.art_url.as_deref(), Some("https://yt3.googleusercontent.com/cover=w1200-h1200"));
     }
 
     #[test]

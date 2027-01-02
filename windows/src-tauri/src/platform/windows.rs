@@ -696,8 +696,16 @@ fn focus_app(exe: &str) -> bool {
 /// `claude.exe` has no window of its own, so it is never the one picked),
 /// started from the Squirrel path or its registered MSIX protocol otherwise.
 fn mochy_exe_path() -> Option<std::path::PathBuf> {
-    let official = std::path::PathBuf::from(r"C:\Local\Mochy\Mochy Desktop\Mochy.exe");
-    official.is_file().then_some(official)
+    for candidate in [
+        r"C:\Local\YtMusicGlobal\Mochy-Desktop\Mochy Desktop\Mochy.exe",
+        r"C:\Local\Mochy\Mochy Desktop\Mochy.exe",
+    ] {
+        let p = std::path::PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// True when `Mochy.exe` is running or installed at its official path.
