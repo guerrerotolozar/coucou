@@ -135,9 +135,15 @@ fn main() {
     };
 
     // Internal Antigravity model rounds (`PreInvocation` with invocationNum > 0
-    // and `PostInvocation`) carry no new UI signal: answer immediately with no IPC.
-    if matches!(event.name.as_str(), "InvocationContinue" | "PostInvocation") {
-        print(reply::stdout(&args.agent, &event.name, None, None));
+    // and `PostInvocation`) and subagent/worker sessions carry no user-facing
+    // turn completion signal: answer immediately with no IPC.
+    if matches!(event.name.as_str(), "InvocationContinue" | "PostInvocation" | "SubagentIgnored") {
+        let reply_event = if event.name == "SubagentIgnored" {
+            normalize::event(&args.event)
+        } else {
+            &event.name
+        };
+        print(reply::stdout(&args.agent, reply_event, None, None));
         std::process::exit(0);
     }
 
@@ -247,14 +253,31 @@ fn prepare(raw: &[u8], args: &Args, env: &dyn Fn(&str) -> Option<String>, cwd: &
     let name = normalize::refine(normalize::event(&raw_event), map);
     map.insert("hook_event_name".into(), Value::String(name.clone()));
 
-    // For Antigravity, look up the human-readable conversation title from
-    // `~/.gemini/antigravity/agyhub_summaries_proto.pb` (e.g. "Coucou").
-    if args.agent.eq_ignore_ascii_case("antigravity")
-        && map.get("session_title").and_then(Value::as_str).map(|s| s.trim().is_empty()).unwrap_or(true)
-    {
+    // For Antigravity, inspect `~/.gemini/antigravity/agyhub_summaries_proto.pb`:
+    //   * Subagent / swarm-worker conversations have a parentConversationId /
+    //     subagentMetadata in field 17 and must NEVER fire false "finished"
+    //     alerts while the parent chat is still working.
+    //   * Root conversations provide their human-readable title (e.g. "Coucou").
+    if args.agent.eq_ignore_ascii_case("antigravity") {
         if let Some(sid) = map.get("session_id").and_then(Value::as_str) {
-            if let Some(title) = extract_antigravity_session_title(sid, env) {
-                map.insert("session_title".into(), Value::String(title));
+            if let Some(meta) = extract_antigravity_session_meta(sid, env) {
+                if meta.is_subagent {
+                    return Some(Event {
+                        line: String::new(),
+                        name: "SubagentIgnored".into(),
+                        question: None,
+                    });
+                }
+                if map
+                    .get("session_title")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    if let Some(title) = meta.title {
+                        map.insert("session_title".into(), Value::String(title));
+                    }
+                }
             }
         }
     }
@@ -334,10 +357,62 @@ fn read_varint(buf: &[u8], mut i: usize) -> Option<(usize, usize)> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgySessionMeta {
+    title: Option<String>,
+    is_subagent: bool,
+}
+
+/// Skips one protobuf field value at `i` for wire type `wtype`.
+fn skip_proto_field(buf: &[u8], i: usize, wtype: usize) -> Option<usize> {
+    match wtype {
+        0 => read_varint(buf, i).map(|(_, next)| next),
+        1 => (i + 8 <= buf.len()).then_some(i + 8),
+        2 => {
+            let (len, next) = read_varint(buf, i)?;
+            (next + len <= buf.len()).then_some(next + len)
+        }
+        5 => (i + 4 <= buf.len()).then_some(i + 4),
+        _ => None,
+    }
+}
+
+/// Inspects field 17 of Antigravity's `ConversationSummary` to tell root chats
+/// apart from subagents / swarm workers (which carry field 5 = parentConversationId,
+/// field 8 = subagentMetadata, or field 6 = rootConversationId != session_id).
+fn field17_is_subagent(buf: &[u8], session_id: &str) -> bool {
+    let mut p = 0;
+    while p < buf.len() {
+        let Some((tag, next)) = read_varint(buf, p) else { break };
+        let fnum = tag >> 3;
+        let wtype = tag & 7;
+        if wtype == 2 {
+            let Some((len, start)) = read_varint(buf, next) else { break };
+            if start + len > buf.len() {
+                break;
+            }
+            if fnum == 5 || fnum == 8 {
+                return true;
+            }
+            if fnum == 6 {
+                let root_id = std::str::from_utf8(&buf[start..start + len]).unwrap_or("");
+                if !root_id.is_empty() && root_id != session_id {
+                    return true;
+                }
+            }
+            p = start + len;
+        } else {
+            let Some(after) = skip_proto_field(buf, next, wtype) else { break };
+            p = after;
+        }
+    }
+    false
+}
+
 /// Parses Antigravity's `agyhub_summaries_proto.pb` map entry for `session_id`:
 /// field 1 (`0x0a`, key = uuid) followed by field 2 (`0x12`, summary message)
-/// whose field 1 (`0x0a`) is the UTF-8 conversation title.
-fn parse_agyhub_title(buf: &[u8], session_id: &str) -> Option<String> {
+/// whose field 1 is the UTF-8 conversation title and field 17 carries parent/subagent metadata.
+fn parse_agyhub_meta(buf: &[u8], session_id: &str) -> Option<AgySessionMeta> {
     let id_bytes = session_id.as_bytes();
     if id_bytes.is_empty() || id_bytes.len() > 127 {
         return None;
@@ -352,16 +427,37 @@ fn parse_agyhub_title(buf: &[u8], session_id: &str) -> Option<String> {
         let rel = buf[pos..].windows(needle.len()).position(|w| w == needle.as_slice())?;
         let j = pos + rel + needle.len();
         if j < buf.len() && buf[j] == 0x12 {
-            if let Some((mlen, k)) = read_varint(buf, j + 1) {
-                if mlen > 0 && k < buf.len() && buf[k] == 0x0a {
-                    if let Some((tlen, m)) = read_varint(buf, k + 1) {
-                        if tlen > 0 && m + tlen <= buf.len() {
-                            let title = String::from_utf8_lossy(&buf[m..m + tlen]).trim().to_string();
-                            if !title.is_empty() {
-                                return Some(title);
+            if let Some((mlen, start)) = read_varint(buf, j + 1) {
+                if mlen > 0 && start + mlen <= buf.len() {
+                    let msg = &buf[start..start + mlen];
+                    let mut p = 0;
+                    let mut title: Option<String> = None;
+                    let mut is_subagent = false;
+                    while p < msg.len() {
+                        let Some((tag, next)) = read_varint(msg, p) else { break };
+                        let fnum = tag >> 3;
+                        let wtype = tag & 7;
+                        if wtype == 2 {
+                            let Some((len, fstart)) = read_varint(msg, next) else { break };
+                            if fstart + len > msg.len() {
+                                break;
                             }
+                            let slice = &msg[fstart..fstart + len];
+                            if fnum == 1 && title.is_none() {
+                                let t = String::from_utf8_lossy(slice).trim().to_string();
+                                if !t.is_empty() {
+                                    title = Some(t);
+                                }
+                            } else if fnum == 17 && field17_is_subagent(slice, session_id) {
+                                is_subagent = true;
+                            }
+                            p = fstart + len;
+                        } else {
+                            let Some(after) = skip_proto_field(msg, next, wtype) else { break };
+                            p = after;
                         }
                     }
+                    return Some(AgySessionMeta { title, is_subagent });
                 }
             }
         }
@@ -370,14 +466,14 @@ fn parse_agyhub_title(buf: &[u8], session_id: &str) -> Option<String> {
     None
 }
 
-fn extract_antigravity_session_title(session_id: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+fn extract_antigravity_session_meta(session_id: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<AgySessionMeta> {
     let home = env("USERPROFILE").or_else(|| env("HOME"))?;
     let path = std::path::Path::new(&home)
         .join(".gemini")
         .join("antigravity")
         .join("agyhub_summaries_proto.pb");
     let buf = std::fs::read(path).ok()?;
-    parse_agyhub_title(&buf, session_id)
+    parse_agyhub_meta(&buf, session_id)
 }
 
 /// Reads the tail of an Antigravity `transcript.jsonl` and returns the content
@@ -863,5 +959,49 @@ mod tests {
             let (v, _) = run(r#"{"tool_name":"run_command"}"#, agent, event);
             assert!(v.get("coucou_kind").is_none(), "{agent} {event}");
         }
+    }
+
+    #[test]
+    fn parses_agyhub_root_and_subagent_entries() {
+        // Minimal protobuf map entry for a root chat ("Coucou") with field 17 carrying root_id == uuid.
+        let root_id = "d96ee30c-39f7-4404-a565-ab23bb9f1b4a";
+        let mut f17_root = Vec::new();
+        f17_root.push(0x32); // field 6 (rootConversationId)
+        f17_root.push(root_id.len() as u8);
+        f17_root.extend_from_slice(root_id.as_bytes());
+        let mut msg_root = Vec::new();
+        msg_root.extend_from_slice(b"\x0a\x06Coucou");
+        msg_root.extend_from_slice(&[0x8a, 0x01, f17_root.len() as u8]);
+        msg_root.extend_from_slice(&f17_root);
+        let mut buf = Vec::new();
+        buf.push(0x0a);
+        buf.push(root_id.len() as u8);
+        buf.extend_from_slice(root_id.as_bytes());
+        buf.push(0x12);
+        buf.push(msg_root.len() as u8);
+        buf.extend_from_slice(&msg_root);
+
+        let meta_root = parse_agyhub_meta(&buf, root_id).unwrap();
+        assert_eq!(meta_root, AgySessionMeta { title: Some("Coucou".into()), is_subagent: false });
+
+        // Minimal protobuf map entry for a subagent (no title, field 17 carries field 5 parent_id + field 8 subagent meta).
+        let sub_id = "c68617da-c2ac-4841-9ef5-50b2616f019c";
+        let mut f17_sub = Vec::new();
+        f17_sub.push(0x2a); // field 5 (parentConversationId)
+        f17_sub.push(root_id.len() as u8);
+        f17_sub.extend_from_slice(root_id.as_bytes());
+        f17_sub.extend_from_slice(b"\x42\x06\x0a\x04self"); // field 8 (subagentMetadata)
+        let mut msg_sub = Vec::new();
+        msg_sub.extend_from_slice(&[0x8a, 0x01, f17_sub.len() as u8]);
+        msg_sub.extend_from_slice(&f17_sub);
+        buf.push(0x0a);
+        buf.push(sub_id.len() as u8);
+        buf.extend_from_slice(sub_id.as_bytes());
+        buf.push(0x12);
+        buf.push(msg_sub.len() as u8);
+        buf.extend_from_slice(&msg_sub);
+
+        let meta_sub = parse_agyhub_meta(&buf, sub_id).unwrap();
+        assert_eq!(meta_sub, AgySessionMeta { title: None, is_subagent: true });
     }
 }
